@@ -34,6 +34,10 @@ face_age_norm = TensorMap('face_age', shape=(1,), tensor_from_file=age_from_hd5,
 face_image_norm_192 = TensorMap('face_image_192', shape=(192, 192, 3), tensor_from_file=image_from_hd5, normalization=ZeroMeanStd1())
 face_image_norm_224 = TensorMap('face_image_224', shape=(224, 224, 3), tensor_from_file=image_from_hd5, normalization=ZeroMeanStd1())
 
+face_image_std_256 = TensorMap('face_image_256', shape=(256, 256, 3), tensor_from_file=image_from_hd5, 
+                                normalization=Standardize(mean=127.5, std=127.5))
+
+
 face_image_norm_1024 = TensorMap('face_image_1024', shape=(1024, 1024, 3), tensor_from_file=image_from_hd5, normalization=ZeroMeanStd1())
 
 sharp_kernel = np.c_[
