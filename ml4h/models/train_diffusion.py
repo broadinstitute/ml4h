@@ -19,10 +19,26 @@ from ml4h.models.diffusion_blocks import DiffusionModel, DiffusionController
 from ml4h.tensor_generators import test_train_valid_tensor_generators, big_batch_from_minibatch_generator
 
 
+def attention_resolutions_for(tensor_map, widths, max_resolution=32):
+    """Spatial resolutions visited by the U-Net down path that are small enough for self-attention.
+
+    Fixed [32, 16, 8] only matches power-of-two inputs (e.g. 256); a 224 input visits 28, 14, 7.
+    The final level is the bottleneck, which gets its own attention in get_network.
+    """
+    resolution = tensor_map.shape[0]
+    visited = []
+    for _ in widths[:-1]:
+        if resolution <= max_resolution:
+            visited.append(resolution)
+        resolution //= 2
+    return visited
+
+
 def train_diffusion_model(args):
     generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
     model = DiffusionModel(args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-                           args.diffusion_loss, args.sigmoid_beta, args.inspect_model, attention_resolutions=[32, 16, 8])
+                           args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
+                           attention_resolutions=attention_resolutions_for(args.tensor_maps_in[0], args.dense_blocks))
 
     model.compile(
         optimizer=tf.keras.optimizers.AdamW(
