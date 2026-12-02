@@ -16,6 +16,7 @@ from ml4h.plots import plot_metric_history, plot_roc
 from ml4h.metrics import coefficient_of_determination, calculate_kid, calculate_fid
 from ml4h.models.model_factory import make_multimodal_multitask_model
 from ml4h.models.diffusion_blocks import DiffusionModel, DiffusionController
+from ml4h.tensormap.face_age import face_image_std_224
 from ml4h.tensor_generators import test_train_valid_tensor_generators, big_batch_from_minibatch_generator
 
 
@@ -34,25 +35,31 @@ def attention_resolutions_for(tensor_map, widths, max_resolution=32):
     return visited
 
 
+def _make_diffusion_model(args):
+    tensor_map = args.tensor_maps_in[0]
+    return DiffusionModel(
+        tensor_map, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
+        args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
+        attention_resolutions=attention_resolutions_for(tensor_map, args.dense_blocks),
+    )
+
+
 def train_diffusion_model(args):
     generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
-    model = DiffusionModel(args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-                           args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
-                           attention_resolutions=attention_resolutions_for(args.tensor_maps_in[0], args.dense_blocks))
-
+    model = _make_diffusion_model(args)
     model.compile(
         optimizer=tf.keras.optimizers.AdamW(
             learning_rate=args.learning_rate, weight_decay=1e-4,
         ),
         loss=keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError(),
     )
+    model.build(model.network.input_shape)
     batch = next(iter(generate_train))
     for k in batch[0]:
         logging.info(f"input {k} {batch[0][k].shape}")
-        feature_batch = batch[0][k]
     for k in batch[1]:
         logging.info(f"label {k} {batch[1][k].shape}")
-    checkpoint_path = f"{args.output_folder}{args.id}/{args.id}.weights.h5"
+    checkpoint_path = os.path.join(args.output_folder, args.id, f'{args.id}.weights.h5')
     checkpoint_callback = tf.keras.callbacks.ModelCheckpoint(
         filepath=checkpoint_path,
         save_weights_only=True,
@@ -63,9 +70,6 @@ def train_diffusion_model(args):
 
     callbacks = [checkpoint_callback]
 
-    # calculate mean and variance of training dataset for normalization
-    model.normalizer.adapt(feature_batch)
-    ##test_preds = model.network.predict(generate_train, steps=1)
     if args.inspect_model:
         model.network.summary(print_fn=logging.info, expand_nested=True)
         # tf.keras.utils.plot_model(
@@ -80,29 +84,27 @@ def train_diffusion_model(args):
         #     layer_range=None,
         #     show_layer_activations=False,
         # )
-        prefix_value = f'{args.output_folder}{args.id}/learning_generations/'
+        prefix_value = os.path.join(args.output_folder, args.id, 'learning_generations')
         if model.tensor_map.axes() == 2:
             plot_partial = partial(model.plot_ecgs, reseed=args.random_seed, prefix=prefix_value)
         else:
             plot_partial = partial(model.plot_images, reseed=args.random_seed, prefix=prefix_value)
         callbacks.append(keras.callbacks.LambdaCallback(on_epoch_end=plot_partial))
 
-    batch = next(iter(generate_train))
-    images = batch[0][model.tensor_map.input_name()]
-    # (2) create a dummy noise_rates tensor of the right shape
-    noise_rates = tf.zeros(
-        [model.batch_size] + [1] * model.tensor_map.axes(),
-        dtype=images.dtype,
-    )
-    # (3) adapt your normalizer, if you hadn’t already
-    model.normalizer.adapt(images)
-    # (4) call the model once
-    _ = model((images, noise_rates))
     if os.path.exists(checkpoint_path):
+        model.optimizer.build(model.network.trainable_variables)
         model.load_weights(checkpoint_path)
         logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
     else:
         logging.info(f'No checkpoint at: {checkpoint_path}')
+        input_name = model.tensor_map.input_name()
+        if model.tensor_map is face_image_std_224:
+            train_images = generate_train.map(lambda features, labels: features[input_name])
+            normalization_images = train_images.unbatch().take(1024).batch(args.batch_size)
+            logging.info('Fitting RGB normalization on 1024 training samples.')
+            model.normalizer.adapt(normalization_images)
+        else:
+            model.normalizer.adapt(batch[0][input_name])
     history = model.fit(
         generate_train,
         steps_per_epoch=args.training_steps,
@@ -380,8 +382,8 @@ def train_diffusion_control_model(args, supervised=False):
 def test_diffusion_control_model(args, unconditioned=False, supervised=False):
     _, _, generate_test = test_train_valid_tensor_generators(**args.__dict__)
     if unconditioned:
-        model = DiffusionModel(args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-                               args.diffusion_loss, args.sigmoid_beta, args.inspect_model)
+        model = _make_diffusion_model(args)
+        model.build(model.network.input_shape)
     elif supervised:
         supervised_model, _, _, _ = make_multimodal_multitask_model(**args.__dict__)
         model = DiffusionController(
@@ -396,25 +398,34 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
             args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model,
         )
 
-    loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
-    model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
-    checkpoint_path = f"{args.output_folder}{args.id}/{args.id}"
-    if os.path.exists(checkpoint_path+'.index'):
+    checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
+    if unconditioned:
+        checkpoint_path += '.weights.h5'
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(f'Diffusion checkpoint not found at {checkpoint_path}')
         model.load_weights(checkpoint_path)
         logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
     else:
-        logging.warning(f'Testing a random model?! No checkpoint at: {checkpoint_path}')
+        loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
+        model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
+        if os.path.exists(checkpoint_path+'.index'):
+            model.load_weights(checkpoint_path)
+            logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
+        else:
+            logging.warning(f'Testing a random model?! No checkpoint at: {checkpoint_path}')
 
     kid_values = []
     fid_values = []
+    test_batches = iter(generate_test)
     for i in range(args.test_steps):
-        batch = next(generate_test)
-        for k in batch[0]:
-            feature_batch = batch[0][k]
-        model.normalizer.adapt(feature_batch)
+        batch = next(test_batches)
         if unconditioned:
+            feature_batch = batch[0][model.tensor_map.input_name()]
             generated_images = model.generate(num_images=args.batch_size, diffusion_steps=50)
         else:
+            for k in batch[0]:
+                feature_batch = batch[0][k]
+            model.normalizer.adapt(feature_batch)
             control_embed = model.control_embed_model(batch[1])
             generated_images = model.generate(control_embed, num_images=args.batch_size, diffusion_steps=50)
         kid_values.append(calculate_kid(feature_batch, generated_images))

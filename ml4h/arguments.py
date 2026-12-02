@@ -291,7 +291,8 @@ def parse_args():
     )
     parser.add_argument(
         '--diffusion_loss', default='sigmoid',
-        help='Loss function to use for diffusion models. Can be sigmoid, mean_absolute_error, or mean_squared_error',
+        help='Diffusion loss: sigmoid (batch-weighted), sigmoid_per_image (unconditional only), '
+             'mean_absolute_error, or mean_squared_error.',
     )
     parser.add_argument(
         '--sigmoid_beta', default=-3, type=float,
