@@ -548,7 +548,8 @@ class DiffusionModel(keras.Model):
             widths: List of channel widths for U-Net levels
             block_depth: Number of residual blocks per level
             kernel_size: Convolution kernel size
-            diffusion_loss: Loss type ('mse' or 'sigmoid')
+            diffusion_loss: Loss type ('mean_squared_error', 'mean_absolute_error',
+                            'sigmoid', or 'sigmoid_per_image')
             sigmoid_beta: Beta parameter for sigmoid loss weighting
             inspect_model: Whether to compute expensive metrics during validation
             attention_resolutions: Spatial resolutions for self-attention (e.g., [32, 16, 8]).
@@ -580,7 +581,11 @@ class DiffusionModel(keras.Model):
             attention_heads=self.attention_heads
         )
         self.ema_network = keras.models.clone_model(self.network)
-        self.use_sigmoid_loss = diffusion_loss == 'sigmoid'
+
+    def build(self, input_shape):
+        if not self.normalizer.built:
+            self.normalizer.build(input_shape[0])
+        super().build(input_shape)
 
     def can_apply(self):
         return self.tensor_map.axes() > 1
@@ -800,6 +805,20 @@ class DiffusionModel(keras.Model):
         generated_images = self.denormalize(generated_images)
         return generated_images
 
+    def _prediction_loss(self, target, prediction, noise_rates, signal_rates):
+        if self.diffusion_loss not in ('sigmoid', 'sigmoid_per_image'):
+            return self.loss(target, prediction)
+
+        log_snr = tf.math.log(tf.square(signal_rates) / tf.square(noise_rates))
+        weights = tf.math.sigmoid(self.sigmoid_beta - log_snr)
+        if self.diffusion_loss == 'sigmoid':
+            # Preserve the original batch-wide weighting for existing runs and ablations.
+            return weights * self.loss(target, prediction)
+
+        squared_error = tf.math.squared_difference(tf.cast(target, tf.float32), tf.cast(prediction, tf.float32))
+        per_image_mse = tf.reduce_mean(squared_error, axis=tuple(range(1, self.tensor_map.axes() + 1)))
+        return tf.reduce_mean(tf.reshape(weights, [-1]) * per_image_mse)
+
     def train_step(self, images_original):
         # normalize images to have standard deviation of 1, like the noises
         images = images_original[0][self.tensor_map.input_name()]
@@ -816,38 +835,23 @@ class DiffusionModel(keras.Model):
         noisy_images = signal_rates * images + noise_rates * noises
 
         with tf.GradientTape() as tape:
-            # Get network prediction (either noise or velocity depending on prediction_type)
-            if self.prediction_type == 'eps':
-                network = self.network
-            else:
-                network = self.network
-
-            pred = network([noisy_images, noise_rates ** 2], training=True)
+            pred = self.network([noisy_images, noise_rates ** 2], training=True)
 
             if self.prediction_type == 'v':
                 # V-prediction: target is v = signal_rate * noise - noise_rate * image
                 # This parameterization has better gradient flow at high noise levels
-                target_v = signal_rates * noises - noise_rates * images
-                prediction_loss = self.loss(target_v, pred)
+                target = signal_rates * noises - noise_rates * images
                 # Recover pred_noises and pred_images for metrics
                 pred_images = signal_rates * noisy_images - noise_rates * pred
                 pred_noises = noise_rates * noisy_images + signal_rates * pred
             else:
                 # Epsilon prediction: target is the noise
-                prediction_loss = self.loss(noises, pred)
+                target = noises
                 pred_noises = pred
                 pred_images = (noisy_images - noise_rates * pred_noises) / signal_rates
 
-            noise_loss = prediction_loss
+            noise_loss = self._prediction_loss(target, pred, noise_rates, signal_rates)
             image_loss = self.loss(images, pred_images)  # only used as metric
-            if self.use_sigmoid_loss:
-                signal_rates_squared = tf.square(signal_rates)
-                noise_rates_squared = tf.square(noise_rates)
-
-                # Compute log-SNR (lambda_t)
-                lambda_t = tf.math.log(signal_rates_squared / noise_rates_squared)
-                weight = tf.math.sigmoid(self.sigmoid_beta - lambda_t)
-                noise_loss = weight * noise_loss
 
         gradients = tape.gradient(noise_loss, self.network.trainable_weights)
         self.optimizer.apply_gradients(zip(gradients, self.network.trainable_weights))
@@ -883,26 +887,18 @@ class DiffusionModel(keras.Model):
 
         if self.prediction_type == 'v':
             # V-prediction: compute loss against velocity target
-            target_v = signal_rates * noises - noise_rates * images
-            noise_loss = self.loss(target_v, pred)
+            target = signal_rates * noises - noise_rates * images
             # Recover pred_noises and pred_images for metrics
             pred_images = signal_rates * noisy_images - noise_rates * pred
             pred_noises = noise_rates * noisy_images + signal_rates * pred
         else:
             # Epsilon prediction
-            noise_loss = self.loss(noises, pred)
+            target = noises
             pred_noises = pred
             pred_images = (noisy_images - noise_rates * pred_noises) / signal_rates
 
+        noise_loss = self._prediction_loss(target, pred, noise_rates, signal_rates)
         image_loss = self.loss(images, pred_images)
-        if self.use_sigmoid_loss:
-            signal_rates_squared = tf.square(signal_rates)
-            noise_rates_squared = tf.square(noise_rates)
-
-            # Compute log-SNR (lambda_t)
-            lambda_t = tf.math.log(signal_rates_squared / noise_rates_squared)
-            weight = tf.math.sigmoid(self.sigmoid_beta - lambda_t)
-            noise_loss = weight * noise_loss
 
         self.image_loss_tracker.update_state(image_loss)
         self.noise_loss_tracker.update_state(noise_loss)
@@ -991,20 +987,20 @@ class DiffusionModel(keras.Model):
     def plot_reconstructions(
         self, images_original, diffusion_amount=0, epoch=None, logs=None, num_rows=2, num_cols=2, prefix='./figures/',
     ):
-        images = images_original[0][self.tensor_map.input_name()]
-        self.normalizer.adapt(images)
-        images = self.normalizer(images, training=False)
+        images = images_original[0][self.tensor_map.input_name()][:num_rows * num_cols]
+        normalized_images = self.normalizer(images, training=False)
         noises = tf.random.normal(shape=(num_rows*num_cols,) + self.tensor_map.shape)
 
         diffusion_times = diffusion_amount * tf.ones(shape=[num_rows*num_cols] + [1] * self.tensor_map.axes())
         noise_rates, signal_rates = self.diffusion_schedule(diffusion_times)
         # mix the images with noises accordingly
-        noisy_images = signal_rates * images + noise_rates * noises
+        noisy_images = signal_rates * normalized_images + noise_rates * noises
 
         # use the network to separate noisy images to their components
-        pred_noises, generated_images = self.denoise(
+        _, generated_images = self.denoise(
             noisy_images, noise_rates, signal_rates, training=False,
         )
+        generated_images = self.denormalize(generated_images)
         plt.figure(figsize=(num_cols * 2.0, num_rows * 2.0), dpi=300)
         for row in range(num_rows):
             for col in range(num_cols):
@@ -1032,7 +1028,7 @@ class DiffusionModel(keras.Model):
                 if images.shape[-1] == 1:
                     plt.imshow(images[index], cmap='gray')
                 else:
-                    img = images[index].numpy()
+                    img = np.asarray(images[index])
                     img = (img - img.min()) / (1e-6 + img.max() - img.min())
                     plt.imshow(img)
                 plt.axis("off")
@@ -1098,6 +1094,9 @@ class DiffusionController(keras.Model):
             inspect_model, supervisor=None, supervision_scalar=0.01, encoder_file=None,
     ):
         super().__init__()
+
+        if diffusion_loss == 'sigmoid_per_image':
+            raise ValueError('sigmoid_per_image is supported only by unconditional diffusion.')
 
         self.input_map = tensor_map
         self.batch_size = batch_size

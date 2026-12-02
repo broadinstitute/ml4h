@@ -3,6 +3,7 @@ import h5py
 import numpy as np
 from typing import Dict
 
+from PIL import Image
 from scipy.signal import convolve2d
 from scipy.ndimage import median_filter
 from scipy.ndimage.interpolation import rotate
@@ -12,13 +13,28 @@ from ml4h.normalizer import Standardize, ZeroMeanStd1
 from ml4h.tensormap.general import pad_or_crop_array_to_shape
 
 
-def image_from_hd5(tm: TensorMap, hd5: h5py.File, dependents: Dict = {}) -> np.ndarray:
+def _decode_image(hd5: h5py.File) -> np.ndarray:
     compressed = hd5["image"][:].tobytes()
     shape = tuple(hd5.attrs["shape"])
+    return np.frombuffer(gzip.decompress(compressed), dtype=np.uint8).reshape(shape)
 
-    raw = gzip.decompress(compressed)
-    arr = np.array(np.frombuffer(raw, dtype=np.uint8).reshape(shape), dtype=np.float32)
+
+def image_from_hd5(tm: TensorMap, hd5: h5py.File, dependents: Dict = {}) -> np.ndarray:
+    arr = _decode_image(hd5).astype(np.float32)
     return pad_or_crop_array_to_shape(tm.shape, arr)
+
+
+def _resized_image_from_hd5(tm: TensorMap, hd5: h5py.File, dependents: Dict = {}) -> np.ndarray:
+    image = _decode_image(hd5)
+    if image.shape == tm.shape:
+        return image.astype(np.float32)
+    if image.ndim == 3 and image.shape[-1] == 1:
+        image = image[..., 0]
+    height, width, _ = tm.shape
+    resized = Image.fromarray(image).convert("RGB").resize(
+        (width, height), Image.Resampling.LANCZOS,
+    )
+    return np.asarray(resized, dtype=np.float32)
 
 
 def age_from_hd5(tm: TensorMap, hd5: h5py.File, dependents: Dict = {}) -> np.ndarray:
@@ -32,12 +48,14 @@ face_image_norm = TensorMap('face_image', shape=(200, 200, 3), tensor_from_file=
 face_age_norm = TensorMap('face_age', shape=(1,), tensor_from_file=age_from_hd5, normalization=Standardize(mean=45, std=20))
 
 face_image_norm_192 = TensorMap('face_image_192', shape=(192, 192, 3), tensor_from_file=image_from_hd5, normalization=ZeroMeanStd1())
-face_image_std_192 = TensorMap('face_image_192', shape=(192, 192, 3), tensor_from_file=image_from_hd5, 
+face_image_std_192 = TensorMap('face_image_192', shape=(192, 192, 3), tensor_from_file=_resized_image_from_hd5, 
                                normalization=Standardize(mean=127.5, std=127.5))
 
 face_image_norm_224 = TensorMap('face_image_224', shape=(224, 224, 3), tensor_from_file=image_from_hd5, normalization=ZeroMeanStd1())
-face_image_std_224 = TensorMap('face_image_224', shape=(224, 224, 3), tensor_from_file=image_from_hd5, 
-                                normalization=Standardize(mean=127.5, std=127.5))
+face_image_std_224 = TensorMap(
+    'face_image_224', shape=(224, 224, 3), tensor_from_file=_resized_image_from_hd5,
+    normalization=Standardize(mean=127.5, std=127.5),
+)
 face_image_std_256 = TensorMap('face_image_256', shape=(256, 256, 3), tensor_from_file=image_from_hd5, 
                                 normalization=Standardize(mean=127.5, std=127.5))
 
