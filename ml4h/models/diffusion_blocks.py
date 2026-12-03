@@ -28,6 +28,7 @@ embedding_max_frequency = 1000.0
 
 # optimization
 ema = 0.999
+PER_IMAGE_SIGMOID_LOSSES = ('sigmoid_per_image', 'sigmoid_per_image_matched')
 
 # plotting - increased for higher quality
 plot_diffusion_steps = 100
@@ -548,8 +549,8 @@ class DiffusionModel(keras.Model):
             widths: List of channel widths for U-Net levels
             block_depth: Number of residual blocks per level
             kernel_size: Convolution kernel size
-            diffusion_loss: Loss type ('mean_squared_error', 'mean_absolute_error',
-                            'sigmoid', or 'sigmoid_per_image')
+            diffusion_loss: Loss type (mean_squared_error, mean_absolute_error,
+                            sigmoid, sigmoid_per_image, or sigmoid_per_image_matched)
             sigmoid_beta: Beta parameter for sigmoid loss weighting
             inspect_model: Whether to compute expensive metrics during validation
             attention_resolutions: Spatial resolutions for self-attention (e.g., [32, 16, 8]).
@@ -573,6 +574,12 @@ class DiffusionModel(keras.Model):
         self.attention_heads = attention_heads
         self.prediction_type = prediction_type
         self.sampler = sampler
+
+        if diffusion_loss == 'sigmoid_per_image_matched':
+            # Training and validation sample time uniformly. Use midpoint quadrature for E[w(t)].
+            times = (tf.range(1024, dtype=tf.float32) + 0.5) / 1024
+            noise_rates, signal_rates = self.diffusion_schedule(times)
+            self.mean_sigmoid_weight = tf.reduce_mean(self._sigmoid_weights(noise_rates, signal_rates))
 
         self.normalizer = layers.Normalization()
         self.network = get_network(
@@ -805,19 +812,28 @@ class DiffusionModel(keras.Model):
         generated_images = self.denormalize(generated_images)
         return generated_images
 
+    def _sigmoid_weights(self, noise_rates, signal_rates):
+        log_snr = tf.math.log(tf.square(signal_rates) / tf.square(noise_rates))
+        return tf.math.sigmoid(self.sigmoid_beta - log_snr)
+
     def _prediction_loss(self, target, prediction, noise_rates, signal_rates):
-        if self.diffusion_loss not in ('sigmoid', 'sigmoid_per_image'):
+        if self.diffusion_loss != 'sigmoid' and self.diffusion_loss not in PER_IMAGE_SIGMOID_LOSSES:
             return self.loss(target, prediction)
 
-        log_snr = tf.math.log(tf.square(signal_rates) / tf.square(noise_rates))
-        weights = tf.math.sigmoid(self.sigmoid_beta - log_snr)
+        weights = self._sigmoid_weights(noise_rates, signal_rates)
         if self.diffusion_loss == 'sigmoid':
             # Preserve the original batch-wide weighting for existing runs and ablations.
             return weights * self.loss(target, prediction)
 
         squared_error = tf.math.squared_difference(tf.cast(target, tf.float32), tf.cast(prediction, tf.float32))
         per_image_mse = tf.reduce_mean(squared_error, axis=tuple(range(1, self.tensor_map.axes() + 1)))
-        return tf.reduce_mean(tf.reshape(weights, [-1]) * per_image_mse)
+        weights = tf.reshape(weights, [-1])
+        if self.diffusion_loss == 'sigmoid_per_image_matched':
+            # Given one image's timestep, the baseline's sum of weights is its
+            # own weight plus the expected weights of the other batch members.
+            other_examples = tf.cast(tf.shape(per_image_mse)[0] - 1, weights.dtype)
+            weights = weights + other_examples * self.mean_sigmoid_weight
+        return tf.reduce_mean(weights * per_image_mse)
 
     def train_step(self, images_original):
         # normalize images to have standard deviation of 1, like the noises
@@ -1095,8 +1111,8 @@ class DiffusionController(keras.Model):
     ):
         super().__init__()
 
-        if diffusion_loss == 'sigmoid_per_image':
-            raise ValueError('sigmoid_per_image is supported only by unconditional diffusion.')
+        if diffusion_loss in PER_IMAGE_SIGMOID_LOSSES:
+            raise ValueError(f'{diffusion_loss} is supported only by unconditional diffusion.')
 
         self.input_map = tensor_map
         self.batch_size = batch_size
