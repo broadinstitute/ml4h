@@ -590,6 +590,14 @@ class DiffusionModel(keras.Model):
         )
         self.ema_network = keras.models.clone_model(self.network)
 
+        self.noise_loss_tracker = keras.metrics.Mean(name="n_loss")
+        self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
+        self.mse_metric = tf.keras.metrics.MeanSquaredError(name="mse")
+        self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
+        if self.tensor_map.axes() == 3 and self.inspect_model:
+            self.kid = KernelInceptionDistance(name="kid", input_shape=self.tensor_map.shape, kernel_image_size=299)
+            self.ms_ssim = MultiScaleSSIM()
+
     def build(self, input_shape):
         if not self.normalizer.built:
             self.normalizer.build(input_shape[0])
@@ -628,17 +636,6 @@ class DiffusionModel(keras.Model):
         config = config.copy()
         config['tensor_map'] = _deserialize_tensor_map_for_diffusion(config['tensor_map'])
         return cls(**config)
-
-    def compile(self, **kwargs):
-        super().compile(**kwargs)
-
-        self.noise_loss_tracker = keras.metrics.Mean(name="n_loss")
-        self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
-        self.mse_metric = tf.keras.metrics.MeanSquaredError(name="mse")
-        self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
-        if self.tensor_map.axes() == 3 and self.inspect_model:
-            self.kid = KernelInceptionDistance(name = "kid", input_shape = self.tensor_map.shape, kernel_image_size=299)
-            self.ms_ssim = MultiScaleSSIM()
 
     def get_compile_config(self):
         return super().get_compile_config()
@@ -1180,6 +1177,16 @@ class DiffusionController(keras.Model):
         self.supervision_scalar = supervision_scalar
         self.inspect_model = False  # inspect_model
 
+        self.noise_loss_tracker = keras.metrics.Mean(name="n_loss")
+        self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
+        self.mse_metric = tf.keras.metrics.MeanSquaredError(name="mse")
+        self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
+        if self.supervisor is not None:
+            self.supervised_loss_tracker = keras.metrics.Mean(name="supervised_loss")
+        if self.input_map.axes() == 3 and self.inspect_model:
+            self.kid = KernelInceptionDistance(name="kid", input_shape=self.input_map.shape, kernel_image_size=299)
+            self.ms_ssim = MultiScaleSSIM()
+
     def get_config(self):
         config = super().get_config().copy()
         config.update({
@@ -1217,18 +1224,6 @@ class DiffusionController(keras.Model):
         config['control_embed_model'] = keras.saving.deserialize_keras_object(config['control_embed_model'])
         config['encoder_file'] = None
         return cls(**config)
-
-    def compile(self, **kwargs):
-        super().compile(**kwargs)
-        self.noise_loss_tracker = keras.metrics.Mean(name="n_loss")
-        self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
-        self.mse_metric = tf.keras.metrics.MeanSquaredError(name="mse")
-        self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
-        if self.supervisor is not None:
-            self.supervised_loss_tracker = keras.metrics.Mean(name="supervised_loss")
-        if self.input_map.axes() == 3 and self.inspect_model:
-            self.kid = KernelInceptionDistance(name="kid", input_shape=self.input_map.shape, kernel_image_size=299)
-            self.ms_ssim = MultiScaleSSIM()
 
     def get_compile_config(self):
         return super().get_compile_config()
