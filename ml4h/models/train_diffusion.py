@@ -446,11 +446,11 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
 
     checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
     if unconditioned:
-        checkpoint_path += '.weights.h5'
+        checkpoint_path += '.keras'
         if not os.path.isfile(checkpoint_path):
             raise FileNotFoundError(f'Diffusion checkpoint not found at {checkpoint_path}')
-        model.load_weights(checkpoint_path)
-        logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
+        model = keras.models.load_model(checkpoint_path, compile=False)
+        logging.info(f'Loaded diffusion model checkpoint at: {checkpoint_path}')
     else:
         loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
         model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
@@ -466,8 +466,9 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
     test_batches = iter(generate_test)
     for i in range(args.test_steps):
         batch = next(test_batches)
+        feature_map = model.tensor_map if unconditioned else model.input_map
+        feature_batch = batch[0][feature_map.input_name()]
         if unconditioned:
-            feature_batch = batch[0][model.tensor_map.input_name()]
             generated_images = model.generate(num_images=args.batch_size, diffusion_steps=50)
         else:
             control_batch = batch[0] if model.autoencoder_control else batch[1]
