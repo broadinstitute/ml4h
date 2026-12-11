@@ -471,11 +471,11 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
 
     checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
     if unconditioned:
-        checkpoint_path += '.weights.h5'
+        checkpoint_path += '.keras'
         if not os.path.isfile(checkpoint_path):
             raise FileNotFoundError(f'Diffusion checkpoint not found at {checkpoint_path}')
-        model.load_weights(checkpoint_path)
-        logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
+        model = keras.models.load_model(checkpoint_path, compile=False)
+        logging.info(f'Loaded diffusion model checkpoint at: {checkpoint_path}')
     else:
         loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
         model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
