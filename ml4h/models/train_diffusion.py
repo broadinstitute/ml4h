@@ -490,8 +490,9 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
     test_batches = iter(generate_test)
     for i in range(args.test_steps):
         batch = next(test_batches)
+        feature_map = model.tensor_map if unconditioned else model.input_map
+        feature_batch = batch[0][feature_map.input_name()]
         if unconditioned:
-            feature_batch = batch[0][model.tensor_map.input_name()]
             generated_images = model.generate(num_images=args.batch_size, diffusion_steps=50)
         else:
             control_batch = batch[0] if model.autoencoder_control else batch[1]
