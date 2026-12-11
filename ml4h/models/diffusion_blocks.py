@@ -12,7 +12,7 @@ from keras import layers
 from keras.models import load_model
 from keras.saving import register_keras_serializable
 
-from ml4h.defines import IMAGE_EXT
+from ml4h.defines import DEFAULT_ATTENTION_RESOLUTIONS, IMAGE_EXT
 from ml4h.TensorMap import TensorMap, Interpretation
 from ml4h.metrics import KernelInceptionDistance, MultiScaleSSIM
 
@@ -33,8 +33,6 @@ PER_IMAGE_SIGMOID_LOSSES = ('sigmoid_per_image', 'sigmoid_per_image_matched')
 # plotting - increased for higher quality
 plot_diffusion_steps = 100
 
-# attention settings
-DEFAULT_ATTENTION_RESOLUTIONS = [32, 16, 8]  # apply attention at these spatial resolutions
 
 @register_keras_serializable()
 def sinusoidal_embedding(x, dims=1):
@@ -240,6 +238,18 @@ def up_block(width, block_depth, conv, upsample, kernel_size, groups=32, use_att
         return x
     return apply
 
+
+def _available_attention_resolutions(input_shape, widths):
+    """Sequence lengths or image heights where the unconditional U-Net can apply self-attention."""
+    if len(input_shape) not in (2, 3):
+        return []
+    sizes = [input_shape[0] // 2**level for level in range(len(widths))]
+    # Down/up blocks are selectable. The bottleneck only supports its automatic attention.
+    if sizes and sizes[-1] > 32:
+        sizes.pop()
+    return [size for size in sizes if size > 0]
+
+
 @register_keras_serializable()
 def get_network(input_shape, widths, block_depth, kernel_size, attention_resolutions=None, attention_heads=8):
     """Build a U-Net with optional self-attention at specified resolutions.
@@ -249,13 +259,22 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
         widths: List of channel widths for each U-Net level
         block_depth: Number of residual blocks per level
         kernel_size: Convolution kernel size
-        attention_resolutions: List of spatial resolutions where attention is applied.
-                              For 256x256 images, typical values are [32, 16, 8].
-                              None or empty list disables attention.
+        attention_resolutions: Sequence lengths or image heights for down/up block self-attention.
+                              None uses the applicable defaults. An empty list skips these blocks'
+                              attention. The bottleneck uses attention at sizes of 32 or less.
         attention_heads: Number of attention heads
     """
+    available = _available_attention_resolutions(input_shape, widths)
     if attention_resolutions is None:
         attention_resolutions = DEFAULT_ATTENTION_RESOLUTIONS
+    else:
+        invalid = [size for size in attention_resolutions if size not in available]
+        if invalid:
+            raise ValueError(
+                f'Invalid --attention_resolutions {invalid} for input shape {tuple(input_shape)} '
+                f'and --dense_blocks {list(widths)}. Available self-attention resolutions are {available}. '
+                'Pass --attention_resolutions without sizes to skip down/up block attention.'
+            )
 
     noisy_images = keras.Input(shape=input_shape)
     conv, upsample, pool, _ = layers_from_shape_control(input_shape)
@@ -287,8 +306,8 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
         )([x, skips])
         current_resolution = current_resolution // 2
 
-    # Bottleneck with attention (always apply attention at bottleneck for larger images)
-    use_bottleneck_attention = (current_resolution <= 32) and ndim <= 2
+    # The bottleneck automatically attends whenever its resolution supports attention.
+    use_bottleneck_attention = current_resolution in available
     for _ in range(block_depth):
         x = residual_block(widths[-1], conv, kernel_size)(x)
     if use_bottleneck_attention:
@@ -553,9 +572,8 @@ class DiffusionModel(keras.Model):
                             sigmoid, sigmoid_per_image, or sigmoid_per_image_matched)
             sigmoid_beta: Beta parameter for sigmoid loss weighting
             inspect_model: Whether to compute expensive metrics during validation
-            attention_resolutions: Spatial resolutions for self-attention (e.g., [32, 16, 8]).
-                                   For 256x256 images, attention at these resolutions is critical.
-                                   Set to [] to disable attention (faster but lower quality).
+            attention_resolutions: Sequence lengths or image heights for down/up block self-attention.
+                                   An empty list leaves only automatic bottleneck attention.
             attention_heads: Number of attention heads (default 8)
             prediction_type: 'eps' for noise prediction, 'v' for v-prediction (better for high resolution)
             sampler: 'ddpm' for original sampler, 'ddim' for deterministic higher-quality sampling
@@ -570,7 +588,10 @@ class DiffusionModel(keras.Model):
         self.diffusion_loss = diffusion_loss
         self.sigmoid_beta   = sigmoid_beta
         self.inspect_model  = False  # inspect_model
-        self.attention_resolutions = attention_resolutions if attention_resolutions is not None else DEFAULT_ATTENTION_RESOLUTIONS
+        if attention_resolutions is None:
+            available = _available_attention_resolutions(tensor_map.shape, widths)
+            attention_resolutions = [size for size in DEFAULT_ATTENTION_RESOLUTIONS if size in available]
+        self.attention_resolutions = attention_resolutions
         self.attention_heads = attention_heads
         self.prediction_type = prediction_type
         self.sampler = sampler
@@ -635,6 +656,10 @@ class DiffusionModel(keras.Model):
     def from_config(cls, config):
         config = config.copy()
         config['tensor_map'] = _deserialize_tensor_map_for_diffusion(config['tensor_map'])
+        # Older checkpoints stored requested sizes even when the U-Net never reached them.
+        if config.get('attention_resolutions') is not None:
+            available = _available_attention_resolutions(config['tensor_map'].shape, config['widths'])
+            config['attention_resolutions'] = [size for size in config['attention_resolutions'] if size in available]
         return cls(**config)
 
     def get_compile_config(self):
