@@ -5,6 +5,11 @@ PyYAML==6.0.2
 numpy==1.26.4
 scipy==1.11.4
 
+# Keras 3.16 passes copy=None when saving weights, which requires NumPy 2.
+keras==3.15.1
+# TensorFlow 2.19 requires protobuf <6. The 1.17.x schemas support protobuf 5.
+tensorflow-metadata==1.17.3
+
 # things logs show (pin to the exact/near-exact versions it found)
 pydot==4.0.1
 nibabel==4.0.2
