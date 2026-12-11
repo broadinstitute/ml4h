@@ -1214,6 +1214,233 @@ def subplot_comparison_scatters(
     logging.info(f"Saved scatter comparisons together at: {figure_path}")
 
 
+def survival_kaplan_meier(times, events):
+    """Return KM steps, removing censored participants and handling tied times."""
+    times = np.asarray(times, dtype=float)
+    events = np.asarray(events, dtype=bool)
+    if times.ndim != 1 or times.shape != events.shape or not len(times):
+        raise ValueError('KM needs nonempty aligned one-dimensional times and events.')
+    if not np.isfinite(times).all() or (times < 0).any():
+        raise ValueError('KM times must be finite and nonnegative.')
+    unique_times, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+    deaths = np.bincount(inverse, weights=events, minlength=len(unique_times))
+    at_risk = len(times) - np.r_[0, np.cumsum(counts[:-1])]
+    survival = np.cumprod(1.0 - deaths / at_risk)
+    return np.r_[0.0, unique_times], np.r_[1.0, survival]
+
+
+def bootstrap_survival_c_index(
+    events, follow_up, risk, n_bootstraps=1000, seed=METRIC_BOOTSTRAP_SEED, return_diagnostics=False,
+):
+    """95% paired-participant percentile CI; optionally report why bounds are unavailable."""
+    if n_bootstraps < 0:
+        raise ValueError('The number of survival bootstrap replicates must be nonnegative.')
+    events = np.asarray(events, dtype=bool)
+    follow_up, risk = np.asarray(follow_up, dtype=float), np.asarray(risk, dtype=float)
+    if events.ndim != 1 or events.shape != follow_up.shape or events.shape != risk.shape:
+        raise ValueError('Bootstrap events, follow-up and risk must be aligned one-dimensional arrays.')
+    if not np.isfinite(follow_up).all() or (follow_up < 0).any() or not np.isfinite(risk).all():
+        raise ValueError('Bootstrap inputs must be finite, with nonnegative follow-up.')
+    rng = np.random.RandomState(seed)
+    scores, first_failure = [], None
+    attempted = 0
+    if len(events):
+        for _ in range(n_bootstraps):
+            indices = rng.randint(0, len(events), size=len(events))
+            attempted += 1
+            try:
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    score = concordance_index_censored(events[indices], follow_up[indices], risk[indices])[0]
+            except ValueError as exc:
+                first_failure = first_failure or str(exc)
+                continue
+            if np.isfinite(score):
+                scores.append(score)
+            else:
+                first_failure = first_failure or 'C-index is nonfinite (no comparable pairs).'
+    ci = (float('nan'), float('nan'))
+    if scores:
+        ci = tuple(float(bound) for bound in np.percentile(
+            scores, [METRIC_CI_LOWER_PERCENTILE, METRIC_CI_UPPER_PERCENTILE],
+        ))
+    diagnostics = {
+        'CI_status': 'ok' if scores else 'disabled' if n_bootstraps == 0 else 'no_valid_bootstraps',
+        'bootstrap_requested': int(n_bootstraps), 'bootstrap_attempted': attempted,
+        'bootstrap_valid': len(scores), 'bootstrap_seed': int(seed),
+    }
+    if first_failure:
+        diagnostics['bootstrap_first_failure'] = first_failure
+    return (ci, diagnostics) if return_diagnostics else ci
+
+
+def plot_transformer_survival(
+    tm, prediction, truth, follow_up_days, event_observed, participant_ids,
+    title, folder, dpi=150, width=9, height=7, num_curves=64,
+    n_bootstraps=1000, bootstrap_seed=METRIC_BOOTSTRAP_SEED,
+):
+    """Plot survival using exact endpoint dates; return metrics and bootstrap diagnostics.
+
+    Horizon calibration/Brier use known outcomes only, not IPCW adjustment.
+    Bin probabilities are conditional survival; the second output half is unused.
+    """
+    prediction, truth = np.asarray(prediction), np.asarray(truth)
+    raw_follow_up = np.asarray(follow_up_days, dtype=float)
+    observed = np.asarray(event_observed, dtype=bool)
+    n = len(prediction)
+    if (not n or prediction.shape != (n, tm.shape[0]) or truth.shape != prediction.shape
+            or raw_follow_up.shape != (n,) or observed.shape != (n,) or len(participant_ids) != n):
+        raise ValueError('Survival predictions, targets, dates and IDs must have matching rows/shapes.')
+    if not np.isfinite(prediction).all() or ((prediction < 0) | (prediction > 1)).any():
+        raise ValueError('Survival probabilities must be finite and between zero and one.')
+    if not np.isfinite(raw_follow_up).all() or (raw_follow_up < 0).any():
+        raise ValueError('Follow-up must be finite and nonnegative.')
+    intervals, horizon = tm.shape[0] // 2, float(tm.days_window)
+    time_grid = np.linspace(0, horizon, intervals + 1)
+    events = observed & (raw_follow_up < horizon)
+    follow_up = np.minimum(raw_follow_up, horizon)
+    if not np.array_equal(events.astype(int), truth[:, intervals:].sum(axis=1)):
+        raise ValueError('Exact event dates disagree with survival targets.')
+    survival = np.column_stack([np.ones(n), np.cumprod(prediction[:, :intervals], axis=1)])
+    risk = 1.0 - survival[:, -1]
+    metrics = {'n_test': n, 'n_events': int(events.sum())}
+    try:
+        with np.errstate(divide='ignore', invalid='ignore'):
+            scores = concordance_index_censored(events, follow_up, risk)
+        metrics.update(dict(zip(
+            ('c_index', 'concordant', 'discordant', 'tied_risk', 'tied_time'),
+            (float(scores[0]), *(int(score) for score in scores[1:])),
+        )))
+    except ValueError as exc:
+        logging.warning('C-index unavailable: %s', exc)
+        metrics['c_index'] = float('nan')
+
+    ci_lower, ci_upper = (float('nan'), float('nan'))
+    diagnostics = {
+        'CI_status': 'undefined_c_index', 'bootstrap_requested': int(n_bootstraps),
+        'bootstrap_attempted': 0, 'bootstrap_valid': 0, 'bootstrap_seed': int(bootstrap_seed),
+    }
+    if np.isfinite(metrics['c_index']):
+        (ci_lower, ci_upper), diagnostics = bootstrap_survival_c_index(
+            events, follow_up, risk, n_bootstraps=n_bootstraps, seed=bootstrap_seed, return_diagnostics=True,
+        )
+    metrics['c_index_ci_95_lower'] = ci_lower
+    metrics['c_index_ci_95_upper'] = ci_upper
+    metrics['c_index_bootstrap'] = diagnostics
+    log_ci = logging.info if diagnostics['CI_status'] == 'ok' else logging.warning
+    log_ci('Survival C-index=%s, 95%% CI=(%s, %s), n=%d, events=%d; bootstrap=%s',
+           metrics['c_index'], ci_lower, ci_upper, n, int(events.sum()), diagnostics)
+
+    os.makedirs(folder, exist_ok=True)
+
+    def finish(fig, ax, filename):
+        ax.set(xlabel='Follow-up time (days)', ylabel='Survival probability', xlim=(0, horizon))
+        ax.legend(loc='best', ncol=5)
+        fig.tight_layout()
+        fig.savefig(os.path.join(folder, filename), dpi=dpi)
+        plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(width, height), dpi=dpi)
+    km_times, km_survival = survival_kaplan_meier(follow_up, events)
+    ax.step(km_times, km_survival, where='post', label='Observed Kaplan–Meier')
+    ax.step(time_grid, survival.mean(axis=0), where='post', label='Mean predicted survival')
+    ci_label = f' (95% CI: {ci_lower:.3f}–{ci_upper:.3f})' if np.isfinite(ci_lower) else ''
+    ax.set_title(f"{title}\nC-index: {metrics['c_index']:.3f}{ci_label}; N={n}, events={events.sum()}")
+    finish(fig, ax, 'population_survival.png')
+
+    if num_curves > 0:
+        fig, ax = plt.subplots(figsize=(width * 2, height * 2), dpi=dpi)
+        for i in range(min(num_curves, n)):
+            endpoint, curve = follow_up[i], survival[i]
+            if events[i]:
+                status, color, marker = 'Event', 'red', 'x'
+            elif endpoint < horizon:
+                status, color, marker = 'Censored', 'blue', '|'
+            else:
+                status, color, marker = 'Survived', 'green', 'o'
+            # Interpolation between bin edges is for visualization only.
+            before = time_grid < endpoint
+            endpoint_survival = float(np.interp(endpoint, time_grid, curve))
+            ax.plot(np.r_[time_grid[before], endpoint], np.r_[curve[before], endpoint_survival],
+                    color=color, alpha=0.75, linewidth=1.5,
+                    label=f'{status}: {participant_ids[i]} S({endpoint:.0f}d)={endpoint_survival:.2f}')
+            ax.plot(endpoint, endpoint_survival, marker=marker, color=color, markersize=7, linestyle='none')
+            if events[i]:
+                ax.annotate(f'Diagnosed day {endpoint:.0f}: {participant_ids[i]}',
+                            xy=(endpoint, endpoint_survival), xytext=(5, 5),
+                            textcoords='offset points', fontsize=8, color=color)
+        ax.set_title(f'{title}: individual predicted survival')
+        finish(fig, ax, 'individual_survival.png')
+
+    known = events | (raw_follow_up >= horizon)
+    metrics['n_calibration_known'] = int(known.sum())
+    metrics['brier_known_outcomes'] = float('nan')
+    if known.any():
+        metrics['brier_known_outcomes'] = float(np.mean((risk[known] - events[known]) ** 2))
+        plot_prediction_calibration(
+            prediction=risk[known, None], truth=events[known, None].astype(float),
+            labels={tm.name: 0}, title=f'{title}_at_{horizon:g}_days_known_outcomes',
+            prefix=folder, n_bins=10, dpi=dpi, width=width, height=height,
+        )
+        plt.close(plt.gcf())
+    else:
+        logging.warning('No known horizon outcomes; skipping calibration.')
+
+    fig, ax = plt.subplots(figsize=(width, height), dpi=dpi)
+    ax.step(km_times, km_survival, where='post', label=f'Overall observed (n={n})',
+            color='black', linestyle='--', linewidth=2)
+    threshold = np.median(risk)
+    for label, selected, color in (('High risk', risk > threshold, 'red'),
+                                   ('Low risk', risk <= threshold, 'green')):
+        if selected.any():
+            times, values = survival_kaplan_meier(follow_up[selected], events[selected])
+            ax.step(times, values, where='post', label=f'{label} (n={selected.sum()})', color=color)
+    ax.set_title(f'{title}: survival by median predicted risk')
+    finish(fig, ax, 'risk_stratified_survival.png')
+    return metrics
+
+
+def evaluate_survival_transformer(model, data, args, folder):
+    """Collect predictions/targets together in test record order and return train-style metric rows."""
+    if args.test_steps == 0:
+        return []
+    dataset = data.dataset('test')
+    if args.test_steps > 0:
+        dataset = dataset.take(args.test_steps)
+    predictions, targets = [], []
+    name = data.tm.output_name()
+    for inputs, labels in dataset:
+        predictions.append(np.asarray(model(inputs, training=False)[name]))
+        targets.append(np.asarray(labels[name]))
+    prediction, truth = np.concatenate(predictions), np.concatenate(targets)
+    records = data.records['test'][:len(prediction)]
+    follow_up = [(r['endpoint'] - pd.Timestamp(r['dates'][0])) / pd.Timedelta(days=1) for r in records]
+    metrics = plot_transformer_survival(
+        data.tm, prediction, truth, follow_up, [r['event'] for r in records],
+        [str(r['person_id']) for r in records], args.id, folder,
+        dpi=args.dpi, width=args.plot_width, height=args.plot_height,
+        num_curves=args.survival_num_curves,
+        n_bootstraps=args.survival_bootstraps, bootstrap_seed=args.random_seed,
+    )
+    # Match the train recipe's tabular JSON. Unestimated confidence intervals and
+    # undefined scores are null, so the file is valid JSON even with no events.
+    c_index_ci = (metrics.pop('c_index_ci_95_lower'), metrics.pop('c_index_ci_95_upper'))
+    c_index_bootstrap = metrics.pop('c_index_bootstrap')
+    rows = []
+    for metric, score in metrics.items():
+        lower, upper = c_index_ci if metric == 'c_index' else (float('nan'), float('nan'))
+        rows.append({
+            'Model': args.id, 'Task': data.tm.name, 'Metric': metric,
+            'Score': score if np.isfinite(score) else None,
+            'CI_95_lower': float(lower) if np.isfinite(lower) else None,
+            'CI_95_upper': float(upper) if np.isfinite(upper) else None,
+            'n': metrics['n_calibration_known'] if metric == 'brier_known_outcomes' else metrics['n_test'],
+            'n_positive': metrics['n_events'],
+        })
+        if metric == 'c_index':
+            rows[-1].update(c_index_bootstrap)
+    return rows
+
+
 def plot_survivorship(
     events: np.ndarray, days_follow_up: np.ndarray, predictions: np.ndarray, title: str,
     prefix: str = './figures/', days_window: int = 1825, dpi: int = 300, width: int = 6, height: int = 6,
@@ -3905,8 +4132,8 @@ def heatmap_performance(df, prefix="./figures/", show=False):
         fig_height = max(4, len(pivot_df) * 0.75)
         plt.figure(figsize=(fig_width, fig_height))
         score_cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
-            "score_saturated_high",
-            ["#f7fbff", "#c6dbef", "#6baed6", "#1f9e89", "#084081"],
+            "score_saturated_low",
+            list(reversed(["#f7fbff", "#c6dbef", "#6baed6", "#1f9e89", "#084081"])),
         )
         im = plt.imshow(
             pivot_df.values,

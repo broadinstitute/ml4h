@@ -321,6 +321,25 @@ age_2 = TensorMap(
     channel_map={'21003_Age-when-attended-assessment-centre_2_0': 0},
 )
 
+def _validate_age_2_wide_dummy(tm, tensor, hd5):
+    if (tensor == tm.sentinel).all():
+        return
+    make_range_validator(1, 120)(tm, tensor, hd5)
+
+
+age_2_wide_dummy = TensorMap(
+    'age_from_wide_csv', Interpretation.CONTINUOUS,
+    path_prefix='continuous', loss='log_cosh', sentinel=0, validator=_validate_age_2_wide_dummy,
+    normalization=Standardize(mean=63.35798891483556, std=7.554638350423902),
+    channel_map={'21003_Age-when-attended-assessment-centre_2_0': 0},
+)
+age_in_days_dummy = TensorMap(
+    'age_in_days', Interpretation.CONTINUOUS,
+    path_prefix='continuous', loss='log_cosh', sentinel=0, validator=_validate_age_2_wide_dummy,
+    normalization=Standardize(mean=63.35798891483556, std=7.554638350423902),
+    channel_map={'21003_Age-when-attended-assessment-centre_2_0': 0},
+)
+
 age_2_wide = TensorMap(
     'age_from_wide_csv', Interpretation.CONTINUOUS,
     path_prefix='continuous', loss='log_cosh', validator=make_range_validator(1, 120),
@@ -367,6 +386,11 @@ sex_dummy1 = TensorMap(
 )
 sex_dummy2 = TensorMap(
     'is_female', Interpretation.CATEGORICAL, storage_type=StorageType.CATEGORICAL_FLAG,
+     path_prefix='categorical', annotation_units=2,
+    channel_map={'Sex_Female_0_0': 0, 'Sex_Male_0_0': 1}, loss='categorical_crossentropy',
+)
+is_male_dummy = TensorMap(
+    'is_male', Interpretation.CATEGORICAL, storage_type=StorageType.CATEGORICAL_FLAG,
      path_prefix='categorical', annotation_units=2,
     channel_map={'Sex_Female_0_0': 0, 'Sex_Male_0_0': 1}, loss='categorical_crossentropy',
 )
@@ -548,7 +572,12 @@ hypertension = TensorMap(
     loss='categorical_crossentropy',
     channel_map={'no_hypertension': 0, 'hypertension': 1},
 )
-
+hypertension_dummy = TensorMap(
+    'hypertension', Interpretation.CATEGORICAL,
+    storage_type=StorageType.CATEGORICAL_FLAG, path_prefix='categorical',
+    loss='categorical_crossentropy',
+    channel_map={'no_hypertension': 0, 'hypertension': 1},
+)
 hypertension_diagnosis = TensorMap(
     'hypertension_diagnosis', Interpretation.CATEGORICAL,
     storage_type=StorageType.CATEGORICAL_INDEX, path_prefix='categorical',
@@ -598,7 +627,11 @@ cad = TensorMap(
     storage_type=StorageType.CATEGORICAL_INDEX, path_prefix='categorical',
     channel_map={'no_coronary_artery_disease':0, 'coronary_artery_disease': 1},
 )
-
+cad_dummy = TensorMap(
+    'cad', Interpretation.CATEGORICAL, loss='categorical_crossentropy',
+    storage_type=StorageType.CATEGORICAL_FLAG, path_prefix='categorical',
+    channel_map={'no_coronary_artery_disease':0, 'coronary_artery_disease': 1},
+)
 target_bmi = TensorMap(
     'target_bmi', Interpretation.CONTINUOUS, shape=(1,),
 )
