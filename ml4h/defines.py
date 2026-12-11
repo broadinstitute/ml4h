@@ -31,6 +31,8 @@ TENSOR_EXT = '.hd5'
 MODEL_EXT = '.keras'
 XML_EXT = '.xml'
 
+DEFAULT_ATTENTION_RESOLUTIONS = (32, 16, 8)
+
 STOP_CHAR = '!'
 JOIN_CHAR = '_'
 CONCAT_CHAR = '-'

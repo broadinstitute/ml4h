@@ -20,28 +20,14 @@ from ml4h.tensormap.face_age import face_image_std_224
 from ml4h.tensor_generators import test_train_valid_tensor_generators, big_batch_from_minibatch_generator
 
 
-def attention_resolutions_for(tensor_map, widths, max_resolution=32):
-    """Spatial resolutions visited by the U-Net down path that are small enough for self-attention.
-
-    Fixed [32, 16, 8] only matches power-of-two inputs (e.g. 256); a 224 input visits 28, 14, 7.
-    The final level is the bottleneck, which gets its own attention in get_network.
-    """
-    resolution = tensor_map.shape[0]
-    visited = []
-    for _ in widths[:-1]:
-        if resolution <= max_resolution:
-            visited.append(resolution)
-        resolution //= 2
-    return visited
-
-
 def _make_diffusion_model(args):
-    tensor_map = args.tensor_maps_in[0]
     return DiffusionModel(
-        tensor_map, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
+        args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
         args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
-        attention_resolutions=attention_resolutions_for(tensor_map, args.dense_blocks),
+        attention_resolutions=args.attention_resolutions,
     )
+
+
 class LoggingModelCheckpoint(tf.keras.callbacks.ModelCheckpoint):
     def on_epoch_end(self, epoch, logs=None):
         previous_best = self.best
@@ -59,21 +45,6 @@ class LoggingModelCheckpoint(tf.keras.callbacks.ModelCheckpoint):
 
 
 def train_diffusion_model(args):
-    generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
-    model = _make_diffusion_model(args)
-    model.compile(
-        optimizer=tf.keras.optimizers.AdamW(
-            learning_rate=args.learning_rate, weight_decay=1e-4,
-        ),
-        loss=keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError(),
-    )
-    model.build(model.network.input_shape)
-    batch = next(iter(generate_train))
-    for k in batch[0]:
-        logging.info(f"input {k} {batch[0][k].shape}")
-    for k in batch[1]:
-        logging.info(f"label {k} {batch[1][k].shape}")
-
     run_dir = os.path.join(args.output_folder, args.id)
     os.makedirs(run_dir, exist_ok=True)
     checkpoint_path = os.path.join(run_dir, f"{args.id}.keras")
@@ -90,16 +61,21 @@ def train_diffusion_model(args):
         model = keras.models.load_model(checkpoint_path)
         logging.info(f'Loaded full model checkpoint, including optimizer state, from: {checkpoint_path}')
     else:
-        model = DiffusionModel(
-            args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-            args.diffusion_loss, args.sigmoid_beta, args.inspect_model, attention_resolutions=[32, 16, 8],
-        )
+        model = _make_diffusion_model(args)
         model.compile(
             optimizer=tf.keras.optimizers.AdamW(
                 learning_rate=args.learning_rate, weight_decay=1e-4,
             ),
             loss=keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError(),
         )
+
+    generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
+    batch = next(iter(generate_train))
+    for k in batch[0]:
+        logging.info(f"input {k} {batch[0][k].shape}")
+    for k in batch[1]:
+        logging.info(f"label {k} {batch[1][k].shape}")
+    if not checkpoint_exists:
         images = batch[0][model.tensor_map.input_name()]
         noise_rates = tf.zeros(
             [model.batch_size] + [1] * model.tensor_map.axes(),
@@ -451,7 +427,6 @@ def train_diffusion_control_model(args, supervised=False):
 
 
 def test_diffusion_control_model(args, unconditioned=False, supervised=False):
-    _, _, generate_test = test_train_valid_tensor_generators(**args.__dict__)
     if unconditioned:
         model = _make_diffusion_model(args)
         model.build(model.network.input_shape)
@@ -487,6 +462,7 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
 
     kid_values = []
     fid_values = []
+    _, _, generate_test = test_train_valid_tensor_generators(**args.__dict__)
     test_batches = iter(generate_test)
     for i in range(args.test_steps):
         batch = next(test_batches)

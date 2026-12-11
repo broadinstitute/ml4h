@@ -26,7 +26,7 @@ from typing import Set, Dict, List, Optional, Tuple
 
 from ml4h.logger import load_config
 from ml4h.TensorMap import TensorMap, TimeSeriesOrder, Interpretation
-from ml4h.defines import IMPUTATION_RANDOM, IMPUTATION_MEAN
+from ml4h.defines import DEFAULT_ATTENTION_RESOLUTIONS, IMPUTATION_RANDOM, IMPUTATION_MEAN
 from ml4h.tensormap.mgb.dynamic import make_mgb_dynamic_tensor_maps
 from ml4h.tensormap.tensor_map_maker import generate_categorical_tensor_map_from_file, \
     generate_latent_tensor_map_from_file
@@ -274,6 +274,12 @@ def parse_args():
     parser.add_argument('--text_window', default=32, type=int, help='Size of text window in number of tokens.')
     parser.add_argument('--hd5_as_text', default=None, help='Path prefix for a TensorMap to learn language models from flattened HD5 arrays.')
     parser.add_argument('--attention_heads', default=4, type=int, help='Number of attention heads in Multi-headed attention layers')
+    parser.add_argument(
+        '--attention_resolutions', nargs='*', type=int, default=list(DEFAULT_ATTENTION_RESOLUTIONS),
+        help='Sequence lengths or image heights for self-attention in the unconditional diffusion U-Net '
+             '(default: %(default)s). Pass the flag without sizes to skip down/up block attention. '
+             'Bottleneck attention is automatic at sizes of 32 or less.',
+    )
     parser.add_argument(
         '--attention_window', default=4, type=int,
         help='For diffusion models, when U-Net representation size is smaller than attention_window '

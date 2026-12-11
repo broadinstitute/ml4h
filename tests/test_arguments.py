@@ -96,3 +96,13 @@ class TestTransformerPositionalEmbedding:
         ]
         args = parse_args()
         assert args.transformer_positional_embedding is True
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ([], [32, 16, 8]),
+    (["--attention_resolutions", "28", "14"], [28, 14]),
+    (["--attention_resolutions"], []),
+])
+def test_attention_resolutions(monkeypatch, tmp_path, flags, expected):
+    monkeypatch.setattr(sys, "argv", ["train", "--output_folder", str(tmp_path), *flags])
+    assert parse_args().attention_resolutions == expected
