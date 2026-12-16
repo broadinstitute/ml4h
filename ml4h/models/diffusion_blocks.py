@@ -12,15 +12,16 @@ from keras import layers
 from keras.models import load_model
 from keras.saving import register_keras_serializable
 
-from ml4h.defines import DEFAULT_ATTENTION_RESOLUTIONS, IMAGE_EXT
+from ml4h.defines import (
+    DEFAULT_ATTENTION_RESOLUTIONS,
+    DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+    DEFAULT_DIFFUSION_MAX_SIGNAL_RATE,
+    IMAGE_EXT,
+)
 from ml4h.TensorMap import TensorMap, Interpretation
 from ml4h.metrics import KernelInceptionDistance, MultiScaleSSIM
 
 Tensor = tf.Tensor
-
-# sampling
-min_signal_rate = 0.02
-max_signal_rate = 0.98
 
 # architecture
 embedding_dims = 256
@@ -32,6 +33,11 @@ PER_IMAGE_SIGMOID_LOSSES = ('sigmoid_per_image', 'sigmoid_per_image_matched')
 
 # plotting - increased for higher quality
 plot_diffusion_steps = 100
+
+
+def _validate_diffusion_signal_rates(diffusion_min_signal_rate, diffusion_max_signal_rate):
+    if not 0 < diffusion_min_signal_rate < diffusion_max_signal_rate <= 1:
+        raise ValueError("Expected 0 < diffusion_min_signal_rate < diffusion_max_signal_rate <= 1.")
 
 
 @register_keras_serializable()
@@ -558,7 +564,8 @@ def get_control_embed_model(output_maps, control_size):
 class DiffusionModel(keras.Model):
     def __init__(self, tensor_map, batch_size, widths, block_depth, kernel_size, diffusion_loss, sigmoid_beta, inspect_model,
                  attention_resolutions=None, attention_heads=8, prediction_type='v', sampler='ddim',
-                 name=None,
+                 name=None, diffusion_min_signal_rate=DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+                 diffusion_max_signal_rate=DEFAULT_DIFFUSION_MAX_SIGNAL_RATE,
                  **kwargs):
         """Diffusion model for image and waveform generation.
 
@@ -577,6 +584,8 @@ class DiffusionModel(keras.Model):
             attention_heads: Number of attention heads (default 8)
             prediction_type: 'eps' for noise prediction, 'v' for v-prediction (better for high resolution)
             sampler: 'ddpm' for original sampler, 'ddim' for deterministic higher-quality sampling
+            diffusion_min_signal_rate: Signal rate at the noisy end of the schedule (t=1).
+            diffusion_max_signal_rate: Signal rate at the clean end of the schedule (t=0).
         """
         super().__init__(name=name, **kwargs)
 
@@ -595,6 +604,9 @@ class DiffusionModel(keras.Model):
         self.attention_heads = attention_heads
         self.prediction_type = prediction_type
         self.sampler = sampler
+        _validate_diffusion_signal_rates(diffusion_min_signal_rate, diffusion_max_signal_rate)
+        self.diffusion_min_signal_rate = float(diffusion_min_signal_rate)
+        self.diffusion_max_signal_rate = float(diffusion_max_signal_rate)
 
         if diffusion_loss == 'sigmoid_per_image_matched':
             # Training and validation sample time uniformly. Use midpoint quadrature for E[w(t)].
@@ -648,6 +660,8 @@ class DiffusionModel(keras.Model):
             "attention_heads": self.attention_heads,
             "prediction_type": self.prediction_type,
             "sampler": self.sampler,
+            "diffusion_min_signal_rate": self.diffusion_min_signal_rate,
+            "diffusion_max_signal_rate": self.diffusion_max_signal_rate,
             # name/trainable/dtype are already in super().get_config()
         })
         return config
@@ -655,6 +669,9 @@ class DiffusionModel(keras.Model):
     @classmethod
     def from_config(cls, config):
         config = config.copy()
+        # Older checkpoints used fixed endpoints and did not store them.
+        config.setdefault('diffusion_min_signal_rate', 0.02)
+        config.setdefault('diffusion_max_signal_rate', 0.98)
         config['tensor_map'] = _deserialize_tensor_map_for_diffusion(config['tensor_map'])
         # Older checkpoints stored requested sizes even when the U-Net never reached them.
         if config.get('attention_resolutions') is not None:
@@ -693,8 +710,8 @@ class DiffusionModel(keras.Model):
 
     def diffusion_schedule(self, diffusion_times):
         # diffusion times -> angles
-        start_angle = tf.acos(max_signal_rate)
-        end_angle = tf.acos(min_signal_rate)
+        start_angle = tf.acos(self.diffusion_max_signal_rate)
+        end_angle = tf.acos(self.diffusion_min_signal_rate)
 
         diffusion_angles = start_angle + diffusion_times * (end_angle - start_angle)
 
@@ -1101,7 +1118,7 @@ class DiffusionModel(keras.Model):
 
         # important line:
         # at the first sampling step, the "noisy image" is pure noise
-        # but its signal rate is assumed to be nonzero (min_signal_rate)
+        # but its signal rate is assumed to be nonzero (diffusion_min_signal_rate)
         next_noisy_images = images * masks + noises * (1 - masks)
         for step in range(diffusion_steps):
             noisy_images = next_noisy_images
@@ -1162,7 +1179,9 @@ class DiffusionController(keras.Model):
             self, tensor_map, output_maps, batch_size, widths, block_depth, conv_x, control_size,
             attention_start, attention_heads, attention_modulo, diffusion_loss, sigmoid_beta, condition_strategy,
             inspect_model, supervisor=None, supervision_scalar=0.01, encoder_file=None,
-            control_embed_model=None, autoencoder_control=None, **kwargs,
+            control_embed_model=None, autoencoder_control=None,
+            diffusion_min_signal_rate=DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+            diffusion_max_signal_rate=DEFAULT_DIFFUSION_MAX_SIGNAL_RATE, **kwargs,
     ):
         super().__init__(**kwargs)
 
@@ -1181,6 +1200,9 @@ class DiffusionController(keras.Model):
         self.attention_modulo = attention_modulo
         self.diffusion_loss = diffusion_loss
         self.condition_strategy = condition_strategy
+        _validate_diffusion_signal_rates(diffusion_min_signal_rate, diffusion_max_signal_rate)
+        self.diffusion_min_signal_rate = float(diffusion_min_signal_rate)
+        self.diffusion_max_signal_rate = float(diffusion_max_signal_rate)
         if control_embed_model is not None:
             self.autoencoder_control = bool(autoencoder_control)
             self.control_embed_model = control_embed_model
@@ -1226,6 +1248,8 @@ class DiffusionController(keras.Model):
             'attention_heads': self.attention_heads,
             'attention_modulo': self.attention_modulo,
             'diffusion_loss': self.diffusion_loss,
+            'diffusion_min_signal_rate': self.diffusion_min_signal_rate,
+            'diffusion_max_signal_rate': self.diffusion_max_signal_rate,
             'sigmoid_beta': self.beta,
             'condition_strategy': self.condition_strategy,
             'inspect_model': self.inspect_model,
@@ -1240,6 +1264,8 @@ class DiffusionController(keras.Model):
     @classmethod
     def from_config(cls, config):
         config = config.copy()
+        config.setdefault('diffusion_min_signal_rate', 0.02)
+        config.setdefault('diffusion_max_signal_rate', 0.98)
         config['tensor_map'] = _deserialize_tensor_map_for_diffusion(config['tensor_map'])
         config['output_maps'] = [_deserialize_tensor_map_for_diffusion(tm) for tm in config['output_maps']]
         supervisor_config = config.pop('supervisor', None)
@@ -1293,8 +1319,8 @@ class DiffusionController(keras.Model):
 
     def diffusion_schedule(self, diffusion_times):
         # diffusion times -> angles
-        start_angle = tf.acos(max_signal_rate)
-        end_angle = tf.acos(min_signal_rate)
+        start_angle = tf.acos(self.diffusion_max_signal_rate)
+        end_angle = tf.acos(self.diffusion_min_signal_rate)
 
         diffusion_angles = start_angle + diffusion_times * (end_angle - start_angle)
 
@@ -1325,7 +1351,7 @@ class DiffusionController(keras.Model):
 
         # important line:
         # at the first sampling step, the "noisy image" is pure noise
-        # but its signal rate is assumed to be nonzero (min_signal_rate)
+        # but its signal rate is assumed to be nonzero (diffusion_min_signal_rate)
         next_noisy_images = initial_noise
         pred_images = None
         for step in range(diffusion_steps):

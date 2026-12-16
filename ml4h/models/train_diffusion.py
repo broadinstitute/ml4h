@@ -25,6 +25,8 @@ def _make_diffusion_model(args):
         args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
         args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
         attention_resolutions=args.attention_resolutions,
+        diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+        diffusion_max_signal_rate=args.diffusion_max_signal_rate,
     )
 
 
@@ -297,12 +299,16 @@ def train_diffusion_control_model(args, supervised=False):
                 args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
                 args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, supervised_model, args.supervision_scalar,
                 args.encoder_file,
+                diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+                diffusion_max_signal_rate=args.diffusion_max_signal_rate,
             )
         else:
             model = DiffusionController(
                 args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
                 args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
                 args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, encoder_file=args.encoder_file,
+                diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+                diffusion_max_signal_rate=args.diffusion_max_signal_rate,
             )
 
         model.compile(
@@ -436,12 +442,16 @@ def test_diffusion_control_model(args, unconditioned=False, supervised=False):
             args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
             args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
             args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, supervised_model, args.supervision_scalar,
+            diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+            diffusion_max_signal_rate=args.diffusion_max_signal_rate,
         )
     else:
         model = DiffusionController(
             args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
             args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
             args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model,
+            diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+            diffusion_max_signal_rate=args.diffusion_max_signal_rate,
         )
 
     checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
