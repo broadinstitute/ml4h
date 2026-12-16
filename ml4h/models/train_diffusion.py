@@ -61,6 +61,7 @@ def train_diffusion_model(args):
     checkpoint_exists = os.path.exists(checkpoint_path)
     if checkpoint_exists:
         model = keras.models.load_model(checkpoint_path)
+        model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
         logging.info(f'Loaded full model checkpoint, including optimizer state, from: {checkpoint_path}')
     else:
         model = _make_diffusion_model(args)
@@ -143,6 +144,7 @@ def train_diffusion_model(args):
         callbacks=callbacks,
     )
     model = keras.models.load_model(checkpoint_path)
+    model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
     plot_metric_history(history, args.training_steps, args.id, os.path.dirname(checkpoint_path))
     if args.inspect_model:
         metrics = model.evaluate(generate_test, batch_size=args.batch_size, steps=args.test_steps, return_dict=True)
@@ -290,6 +292,7 @@ def train_diffusion_control_model(args, supervised=False):
     checkpoint_exists = os.path.exists(checkpoint_path)
     if checkpoint_exists:
         model = keras.models.load_model(checkpoint_path)
+        model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
         logging.info(f'Loaded full model checkpoint, including optimizer state, from: {checkpoint_path}')
     else:
         if supervised:
@@ -394,6 +397,7 @@ def train_diffusion_control_model(args, supervised=False):
     )
     plot_metric_history(history, args.training_steps, args.id, os.path.dirname(checkpoint_path))
     model = keras.models.load_model(checkpoint_path)
+    model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
     if args.encoder_file is not None:
         model.control_embed_model.save(args.encoder_file)
         logging.info(f'Saved diffusion optimized encoder at: {args.encoder_file}')

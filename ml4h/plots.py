@@ -473,43 +473,44 @@ def plot_metric_history(history, training_steps: int, title: str, prefix="./figu
         return
     row = 0
     col = 0
-    total_plots = int(
-        math.ceil(len(history.history) / 2),
-    )  # divide by 2 because we plot validation and train histories together
+    plot_keys = [
+        key for key in sorted(history.history)
+        if not key.startswith("val_") or key in ("val_kid", "val_fid", "val_supervised_loss")
+    ]
+    total_plots = len(plot_keys)
     cols = max(2, int(math.ceil(math.sqrt(total_plots))))
     rows = max(2, int(math.ceil(total_plots / cols)))
     f, axes = plt.subplots(
         rows, cols, figsize=(int(cols * width), int(rows * height)), dpi=dpi,
     )
 
-    for k in sorted(history.history.keys()):
+    for k in plot_keys:
         if len(history.history[k]) < 2:
             logging.info(f"Not enough epochs to plot learning curves at:{k}")
             return
-        if not k.startswith("val_") or k in ['val_kid', 'val_supervised_loss']:
-            if isinstance(history.history[k][0], LearningRateSchedule):
-                history.history[k] = [
-                    history.history[k][0](i * training_steps)
-                    for i in range(len(history.history[k]))
-                ]
-            axes[row, col].plot(history.history[k])
-            k_split = str(k).replace("output_", "").split("_")
-            k_title = " ".join(OrderedDict.fromkeys(k_split))
-            axes[row, col].set_title(k_title.capitalize())
-            axes[row, col].set_xlabel("Epoch")
-            if "val_" + k in history.history:
-                axes[row, col].plot(history.history["val_" + k])
-                labels = ["Train", "Validation"]
-            else:
-                labels = [k]
-            axes[row, col].legend(labels)
+        if isinstance(history.history[k][0], LearningRateSchedule):
+            history.history[k] = [
+                history.history[k][0](i * training_steps)
+                for i in range(len(history.history[k]))
+            ]
+        axes[row, col].plot(history.history[k])
+        k_split = str(k).replace("output_", "").split("_")
+        k_title = " ".join(OrderedDict.fromkeys(k_split))
+        axes[row, col].set_title(k_title.capitalize())
+        axes[row, col].set_xlabel("Epoch")
+        if "val_" + k in history.history:
+            axes[row, col].plot(history.history["val_" + k])
+            labels = ["Train", "Validation"]
+        else:
+            labels = [k]
+        axes[row, col].legend(labels)
 
-            row += 1
-            if row == rows:
-                row = 0
-                col += 1
-                if col >= cols:
-                    break
+        row += 1
+        if row == rows:
+            row = 0
+            col += 1
+            if col >= cols:
+                break
 
     plt.tight_layout()
     now_string = datetime.now().strftime('%Y-%m-%d_%H-%M')
