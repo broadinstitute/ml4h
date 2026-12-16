@@ -425,7 +425,10 @@ def parse_args():
     # Run specific and debugging arguments
     parser.add_argument('--id', default='no_id', help='Identifier for this run, user-defined string to keep experiments organized.')
     parser.add_argument('--random_seed', default=12878, type=int, help='Random seed to use throughout run.  Always use np.random.')
-    parser.add_argument('--write_pngs', default=False, action='store_true', help='Write pngs of slices.')
+    parser.add_argument(
+        '--write_pngs', default=False, action='store_true',
+        help='Write PNGs of slices or save diffusion samples to learning_generations after each epoch.',
+    )
     parser.add_argument('--dpi', default=300, type=int, help='Dots per inch of figures made in plots.py')
     parser.add_argument('--plot_width', default=6, type=int, help='Width in inches of figures made in plots.py')
     parser.add_argument('--plot_height', default=6, type=int, help='Height in inches of figures made in plots.py')

@@ -114,7 +114,9 @@ def train_diffusion_model(args):
         #     layer_range=None,
         #     show_layer_activations=False,
         # )
-        prefix_value = os.path.join(args.output_folder, args.id, 'learning_generations')
+
+    if args.write_pngs:
+        prefix_value = os.path.join(run_dir, 'learning_generations')
         if model.tensor_map.axes() == 2:
             plot_partial = partial(model.plot_ecgs, reseed=args.random_seed, prefix=prefix_value)
         else:
@@ -365,8 +367,9 @@ def train_diffusion_control_model(args, supervised=False):
         #     layer_range=None,
         #     show_layer_activations=True,
         # )
-        prefix_value = f'{args.output_folder}{args.id}/learning_generations/'
-        # Create a partial function with reseed and prefix pre-filled
+
+    if args.write_pngs:
+        prefix_value = os.path.join(run_dir, 'learning_generations')
         if model.input_map.axes() == 2:
             plot_partial = partial(model.plot_ecgs, reseed=args.random_seed, prefix=prefix_value)
         else:
