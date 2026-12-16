@@ -1026,35 +1026,35 @@ class KernelInceptionDistance(keras.metrics.Metric):
 
         # KID is estimated per batch and is averaged across batches
         self.kid_tracker = keras.metrics.Mean(name="kid_tracker")
+        self.input_shape = tuple(input_shape)
+        self.kernel_image_size = kernel_image_size
+        self._encode = None
 
-        # a pretrained InceptionV3 is used without its classification layer
-        # transform the pixel values to the 0-255 range, then use the same
-        # preprocessing as during pretraining
-        self.encoder = keras.Sequential(
-            [
-                keras.Input(shape=input_shape), # TODO: handle multi-channel
-                keras.layers.Lambda(lambda x: tf.tile(x, [1, 1, 1, 3])),
-                keras.layers.Rescaling(255.0),
-                keras.layers.Resizing(height=kernel_image_size, width=kernel_image_size),
-                keras.layers.Lambda(keras.applications.inception_v3.preprocess_input),
-                keras.applications.InceptionV3(
-                    include_top=False,
-                    input_shape=(kernel_image_size, kernel_image_size, 3),
-                    weights="imagenet",
-                ),
-                keras.layers.GlobalAveragePooling2D(),
-            ],
-            name="inception_encoder",
-        )
+    def encode(self, images):
+        """Return pooled Inception features for images in [0, 1]."""
+        if self._encode is None:
+            with tf.init_scope():
+                # The frozen encoder is only needed during evaluation.
+                encoder = keras.applications.InceptionV3(
+                    include_top=False, pooling="avg", weights="imagenet",
+                    input_shape=(self.kernel_image_size, self.kernel_image_size, 3),
+                )
+                self._encode = lambda pixels: encoder(pixels, training=False)
+        if self.input_shape[-1] in (3, 4):
+            images = images[..., :3]
+        else:
+            images = tf.image.grayscale_to_rgb(images[..., :1])
+        images = tf.image.resize(images, (self.kernel_image_size, self.kernel_image_size))
+        return tf.cast(self._encode(2.0 * images - 1.0), tf.float32)
 
     def polynomial_kernel(self, features_1, features_2):
         feature_dimensions = tf.cast(tf.shape(features_1)[1], dtype=tf.float32)
         return (features_1 @ tf.transpose(features_2) / feature_dimensions + 1.0) ** 3.0
 
     def update_state(self, real_images, generated_images, sample_weight=None):
-        real_features = self.encoder(real_images, training=False)
-        generated_features = self.encoder(generated_images, training=False)
+        self.update_features(self.encode(real_images), self.encode(generated_images))
 
+    def update_features(self, real_features, generated_features):
         # compute polynomial kernels using the two sets of features
         kernel_real = self.polynomial_kernel(real_features, real_features)
         kernel_generated = self.polynomial_kernel(
@@ -1065,23 +1065,66 @@ class KernelInceptionDistance(keras.metrics.Metric):
         # estimate the squared maximum mean discrepancy using the average kernel values
         batch_size = tf.shape(real_features)[0]
         batch_size_f = tf.cast(batch_size, dtype=tf.float32)
-        mean_kernel_real = tf.reduce_sum(kernel_real * (1.0 - tf.eye(batch_size))) / (
-            batch_size_f * (batch_size_f - 1.0)
+        pair_count = batch_size_f * (batch_size_f - 1.0)
+        mean_kernel_real = tf.math.divide_no_nan(
+            tf.reduce_sum(kernel_real) - tf.linalg.trace(kernel_real), pair_count,
         )
-        mean_kernel_generated = tf.reduce_sum(
-            kernel_generated * (1.0 - tf.eye(batch_size))
-        ) / (batch_size_f * (batch_size_f - 1.0))
+        mean_kernel_generated = tf.math.divide_no_nan(
+            tf.reduce_sum(kernel_generated) - tf.linalg.trace(kernel_generated), pair_count,
+        )
         mean_kernel_cross = tf.reduce_mean(kernel_cross)
         kid = mean_kernel_real + mean_kernel_generated - 2.0 * mean_kernel_cross
 
-        # update the average KID estimate
-        self.kid_tracker.update_state(kid)
+        self.kid_tracker.update_state(kid, sample_weight=tf.cast(batch_size > 1, tf.float32))
 
     def result(self):
-        return self.kid_tracker.result()
+        return tf.where(self.kid_tracker.count > 0, self.kid_tracker.result(), float("nan"))
 
     def reset_state(self):
         self.kid_tracker.reset_state()
+
+
+class FrechetInceptionDistance(keras.metrics.Metric):
+    """FID from Inception features pooled across all evaluation batches."""
+
+    def __init__(self, feature_dim=2048, name="fid", **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.feature_dim = feature_dim
+        self.count = self.add_variable((), "zeros", dtype="float64", name="count")
+        self.feature_sums = self.add_variable((2, feature_dim), "zeros", dtype="float64", name="feature_sums")
+        self.feature_products = self.add_variable(
+            (2, feature_dim, feature_dim), "zeros", dtype="float64", name="feature_products",
+        )
+
+    def update_state(self, real_features, generated_features):
+        features = tf.cast(tf.stack([real_features, generated_features]), tf.float64)
+        self.count.assign_add(tf.cast(tf.shape(features)[1], tf.float64))
+        self.feature_sums.assign_add(tf.reduce_sum(features, axis=1))
+        self.feature_products.assign_add(tf.matmul(features, features, transpose_a=True))
+
+    def result(self):
+        def distance():
+            means = self.feature_sums / self.count
+            covariances = (
+                self.feature_products - self.count * means[:, :, None] * means[:, None, :]
+            ) / (self.count - 1.0)
+            real_cov, generated_cov = tf.unstack(covariances)
+            # The symmetric product has the same nonzero eigenvalues as real_cov @ generated_cov.
+            eigenvalues, eigenvectors = tf.linalg.eigh(real_cov)
+            real_root = tf.matmul(
+                eigenvectors * tf.sqrt(tf.maximum(eigenvalues, 0.0)), eigenvectors, transpose_b=True,
+            )
+            product = real_root @ generated_cov @ real_root
+            eigenvalues = tf.linalg.eigvalsh((product + tf.transpose(product)) * 0.5)
+            cross_trace = tf.reduce_sum(tf.sqrt(tf.maximum(eigenvalues, 0.0)))
+            mean_distance = tf.reduce_sum(tf.square(means[0] - means[1]))
+            value = mean_distance + tf.linalg.trace(real_cov + generated_cov) - 2.0 * cross_trace
+            return tf.cast(tf.maximum(value, 0.0), self.dtype)
+
+        return tf.cond(self.count > 1, distance, lambda: tf.constant(float("nan"), dtype=self.dtype))
+
+    def get_config(self):
+        return {**super().get_config(), "feature_dim": self.feature_dim}
 
 
 class InceptionScore(keras.metrics.Metric):

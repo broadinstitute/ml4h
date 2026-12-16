@@ -19,7 +19,8 @@ from ml4h.defines import (
     IMAGE_EXT,
 )
 from ml4h.TensorMap import TensorMap, Interpretation
-from ml4h.metrics import KernelInceptionDistance, MultiScaleSSIM
+from ml4h.metrics import FrechetInceptionDistance, KernelInceptionDistance
+from ml4h.normalizer import Standardize
 
 Tensor = tf.Tensor
 
@@ -560,8 +561,89 @@ def get_control_embed_model(output_maps, control_size):
     c = layers.Dense(control_size, activation='linear')(c)
     return keras.Model(control_ins, c, name='control_embed')
 
+class _DiffusionImageMetrics:
+    def __init__(self, image_shape, image_range):
+        self.kid = KernelInceptionDistance(name="kid", input_shape=image_shape, kernel_image_size=299)
+        self.fid = FrechetInceptionDistance()
+        self.image_range = image_range
+
+    def update_state(self, real, generated):
+        # Convert both sets with the same pixel range.
+        real = tf.cast(real, tf.float32)
+        generated = tf.cast(generated, tf.float32)
+        if self.image_range is None:
+            real_min, real_max = tf.reduce_min(real), tf.reduce_max(real)
+            low = tf.where(real_min >= 0, 0.0, tf.minimum(real_min, -1.0))
+            high = tf.where(real_max <= 1, 1.0, tf.maximum(real_max, tf.where(real_min >= 0, 255.0, 1.0)))
+        else:
+            low, high = self.image_range
+        real = tf.clip_by_value((real - low) / (high - low), 0.0, 1.0)
+        generated = tf.clip_by_value((generated - low) / (high - low), 0.0, 1.0)
+        real_features = self.kid.encode(real)
+        generated_features = self.kid.encode(generated)
+        self.kid.update_features(real_features, generated_features)
+        self.fid.update_state(real_features, generated_features)
+
+
+class _DiffusionWithImageMetrics(keras.Model):
+    def __init__(self, inspection_image_range=None, **kwargs):
+        super().__init__(**kwargs)
+        self.inspection_image_range = tuple(inspection_image_range) if inspection_image_range is not None else None
+        self._image_metrics = None
+
+    def configure_inspection(self, inspect_model, tensor_map):
+        self.inspect_model = inspect_model
+        previous_metrics = self._image_metrics
+        if tensor_map.axes() == 3 and isinstance(tensor_map.normalization, Standardize):
+            normalization = tensor_map.normalization
+            self.inspection_image_range = (
+                float(-normalization.mean / normalization.std),
+                float((255.0 - normalization.mean) / normalization.std),
+            )
+        if inspect_model and tensor_map.axes() == 3:
+            if self._image_metrics is None or self._image_metrics.image_range != self.inspection_image_range:
+                self._image_metrics = _DiffusionImageMetrics(tensor_map.shape, self.inspection_image_range)
+        else:
+            self._image_metrics = None
+        if self._image_metrics is not previous_metrics:
+            self.test_function = None
+
+    def get_config(self):
+        return {**super().get_config(), "inspection_image_range": self.inspection_image_range}
+
+    @property
+    def _training_metrics(self):
+        return [self.noise_loss_tracker, self.image_loss_tracker, self.mse_metric, self.mae_metric]
+
+    @property
+    def metrics(self):
+        metrics = self._training_metrics
+        if self._image_metrics is not None:
+            metrics.extend([self._image_metrics.kid, self._image_metrics.fid])
+        return metrics
+
+    def _test_metrics_result(self):
+        logs = {metric.name: metric.result() for metric in self._training_metrics}
+        if self._image_metrics is not None:
+            logs["kid"] = self._image_metrics.kid.result()
+        return logs
+
+    def _get_metrics_result_or_logs(self, logs):
+        if "kid" in logs and self._image_metrics is not None:
+            # Keras calls this at the end of evaluation. Compute pooled FID once.
+            return self.get_metrics_result()
+        return super()._get_metrics_result_or_logs(logs)
+
+    def test_on_batch(self, x, y=None, sample_weight=None, return_dict=False):
+        if self._image_metrics is None:
+            return super().test_on_batch(x, y=y, sample_weight=sample_weight, return_dict=return_dict)
+        logs = super().test_on_batch(x, y=y, sample_weight=sample_weight, return_dict=True)
+        logs = self._get_metrics_result_or_logs(logs)
+        return logs if return_dict else self._flatten_metrics_in_order(logs)
+
+
 @register_keras_serializable()
-class DiffusionModel(keras.Model):
+class DiffusionModel(_DiffusionWithImageMetrics):
     def __init__(self, tensor_map, batch_size, widths, block_depth, kernel_size, diffusion_loss, sigmoid_beta, inspect_model,
                  attention_resolutions=None, attention_heads=8, prediction_type='v', sampler='ddim',
                  name=None, diffusion_min_signal_rate=DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
@@ -596,7 +678,6 @@ class DiffusionModel(keras.Model):
         self.kernel_size    = kernel_size
         self.diffusion_loss = diffusion_loss
         self.sigmoid_beta   = sigmoid_beta
-        self.inspect_model  = False  # inspect_model
         if attention_resolutions is None:
             available = _available_attention_resolutions(tensor_map.shape, widths)
             attention_resolutions = [size for size in DEFAULT_ATTENTION_RESOLUTIONS if size in available]
@@ -627,9 +708,7 @@ class DiffusionModel(keras.Model):
         self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
         self.mse_metric = tf.keras.metrics.MeanSquaredError(name="mse")
         self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
-        if self.tensor_map.axes() == 3 and self.inspect_model:
-            self.kid = KernelInceptionDistance(name="kid", input_shape=self.tensor_map.shape, kernel_image_size=299)
-            self.ms_ssim = MultiScaleSSIM()
+        self.configure_inspection(inspect_model, tensor_map)
 
     def build(self, input_shape):
         if not self.normalizer.built:
@@ -689,14 +768,6 @@ class DiffusionModel(keras.Model):
         self.compile(**compile_config)
         if hasattr(self.optimizer, "build") and not self.optimizer.built:
             self.optimizer.build(self.network.trainable_weights)
-
-    @property
-    def metrics(self):
-        m = [self.noise_loss_tracker, self.image_loss_tracker, self.mse_metric, self.mae_metric]
-        if self.tensor_map.axes() == 3 and self.inspect_model:
-            m.append(self.kid)
-            m.append(self.ms_ssim)
-        return m
 
     def denormalize(self, images):
         with tf.init_scope():
@@ -932,13 +1003,12 @@ class DiffusionModel(keras.Model):
         for weight, ema_weight in zip(self.network.weights, self.ema_network.weights):
             ema_weight.assign(ema * ema_weight + (1 - ema) * weight)
 
-        # KID is not measured during the training phase for computational efficiency
-        return {m.name: m.result() for m in self.metrics}
+        return {m.name: m.result() for m in self._training_metrics}
 
     def test_step(self, images_original):
         # normalize images to have standard deviation of 1, like the noises
-        images = images_original[0][self.tensor_map.input_name()]
-        images = self.normalizer(images, training=False)
+        real_images = images_original[0][self.tensor_map.input_name()]
+        images = self.normalizer(real_images, training=False)
         noises = tf.random.normal(shape=(self.batch_size,) + self.tensor_map.shape)
 
         # sample uniform random diffusion times
@@ -972,17 +1042,11 @@ class DiffusionModel(keras.Model):
         self.mse_metric.update_state(noises, pred_noises)
         self.mae_metric.update_state(noises, pred_noises)
 
-        # measure KID between real and generated images
-        # this is computationally demanding, kid_diffusion_steps has to be small
-        if self.tensor_map.axes() == 3 and self.inspect_model:
-            images = self.denormalize(images)
-            generated_images = self.generate(
-                num_images=self.batch_size, diffusion_steps=50
-            )
-            self.kid.update_state(images, generated_images)
-            self.ms_ssim.update_state(images, generated_images, 255)
+        if self._image_metrics is not None:
+            generated_images = self.generate(num_images=self.batch_size, diffusion_steps=50)
+            self._image_metrics.update_state(real_images, generated_images)
 
-        return {m.name: m.result() for m in self.metrics}
+        return self._test_metrics_result()
 
     def call(self, inputs, training=False):
         """
@@ -1174,7 +1238,7 @@ def _deserialize_tensor_map_for_diffusion(config):
 
 
 @register_keras_serializable()
-class DiffusionController(keras.Model):
+class DiffusionController(_DiffusionWithImageMetrics):
     def __init__(
             self, tensor_map, output_maps, batch_size, widths, block_depth, conv_x, control_size,
             attention_start, attention_heads, attention_modulo, diffusion_loss, sigmoid_beta, condition_strategy,
@@ -1222,7 +1286,6 @@ class DiffusionController(keras.Model):
         self.beta = sigmoid_beta
         self.supervisor = supervisor
         self.supervision_scalar = supervision_scalar
-        self.inspect_model = False  # inspect_model
 
         self.noise_loss_tracker = keras.metrics.Mean(name="n_loss")
         self.image_loss_tracker = keras.metrics.Mean(name="i_loss")
@@ -1230,9 +1293,7 @@ class DiffusionController(keras.Model):
         self.mae_metric = tf.keras.metrics.MeanAbsoluteError(name="mae")
         if self.supervisor is not None:
             self.supervised_loss_tracker = keras.metrics.Mean(name="supervised_loss")
-        if self.input_map.axes() == 3 and self.inspect_model:
-            self.kid = KernelInceptionDistance(name="kid", input_shape=self.input_map.shape, kernel_image_size=299)
-            self.ms_ssim = MultiScaleSSIM()
+        self.configure_inspection(inspect_model, tensor_map)
 
     def get_config(self):
         config = super().get_config().copy()
@@ -1301,14 +1362,11 @@ class DiffusionController(keras.Model):
         return self.control_embed_model(control_values)
 
     @property
-    def metrics(self):
-        m = [self.noise_loss_tracker, self.image_loss_tracker, self.mse_metric, self.mae_metric]
+    def _training_metrics(self):
+        metrics = super()._training_metrics
         if self.supervisor is not None:
-            m.append(self.supervised_loss_tracker)
-        if self.input_map.axes() == 3 and self.inspect_model:
-            m.append(self.kid)
-            m.append(self.ms_ssim)
-        return m
+            metrics.append(self.supervised_loss_tracker)
+        return metrics
 
     def denormalize(self, images):
         with tf.init_scope():
@@ -1455,14 +1513,12 @@ class DiffusionController(keras.Model):
         for weight, ema_weight in zip(self.network.weights, self.ema_network.weights):
             ema_weight.assign(ema * ema_weight + (1 - ema) * weight)
 
-        # KID is not measured during the training phase for computational efficiency
-        return {m.name: m.result() for m in self.metrics}
+        return {m.name: m.result() for m in self._training_metrics}
 
     def test_step(self, batch):
         # normalize images to have standard deviation of 1, like the noises
-        images = batch[0][self.input_map.input_name()]
-        # self.normalizer.adapt(images)
-        images = self.normalizer(images, training=False)
+        real_images = batch[0][self.input_map.input_name()]
+        images = self.normalizer(real_images, training=False)
 
         control_embed = self.embed_control(batch[0] if self.autoencoder_control else batch[1])
 
@@ -1507,17 +1563,11 @@ class DiffusionController(keras.Model):
         self.mse_metric.update_state(noises, pred_noises)
         self.mae_metric.update_state(noises, pred_noises)
 
-        # measure KID between real and generated images
-        # this is computationally demanding, kid_diffusion_steps has to be small
-        if self.input_map.axes() == 3 and self.inspect_model:
-            images = self.denormalize(images)
-            generated_images = self.generate(control_embed,
-                                             num_images=self.batch_size, diffusion_steps=20
-                                             )
-            self.kid.update_state(images, generated_images)
-            self.ms_ssim.update_state(images, generated_images, 255)
+        if self._image_metrics is not None:
+            generated_images = self.generate(control_embed, num_images=self.batch_size, diffusion_steps=20)
+            self._image_metrics.update_state(real_images, generated_images)
 
-        return {m.name: m.result() for m in self.metrics}
+        return self._test_metrics_result()
 
     def call(self, batch, training=False):
         """
