@@ -106,3 +106,13 @@ class TestTransformerPositionalEmbedding:
 def test_attention_resolutions(monkeypatch, tmp_path, flags, expected):
     monkeypatch.setattr(sys, "argv", ["train", "--output_folder", str(tmp_path), *flags])
     assert parse_args().attention_resolutions == expected
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ([], (0.02, 0.99995)),
+    (["--diffusion_min_signal_rate", "0.05", "--diffusion_max_signal_rate", "0.95"], (0.05, 0.95)),
+])
+def test_diffusion_signal_rate_arguments(monkeypatch, tmp_path, flags, expected):
+    monkeypatch.setattr(sys, "argv", ["train", "--output_folder", str(tmp_path), *flags])
+    args = parse_args()
+    assert (args.diffusion_min_signal_rate, args.diffusion_max_signal_rate) == expected

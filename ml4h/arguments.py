@@ -26,7 +26,10 @@ from typing import Set, Dict, List, Optional, Tuple
 
 from ml4h.logger import load_config
 from ml4h.TensorMap import TensorMap, TimeSeriesOrder, Interpretation
-from ml4h.defines import DEFAULT_ATTENTION_RESOLUTIONS, IMPUTATION_RANDOM, IMPUTATION_MEAN
+from ml4h.defines import (
+    DEFAULT_ATTENTION_RESOLUTIONS, DEFAULT_DIFFUSION_MAX_SIGNAL_RATE, DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+    IMPUTATION_RANDOM, IMPUTATION_MEAN,
+)
 from ml4h.tensormap.mgb.dynamic import make_mgb_dynamic_tensor_maps
 from ml4h.tensormap.tensor_map_maker import generate_categorical_tensor_map_from_file, \
     generate_latent_tensor_map_from_file
@@ -294,6 +297,14 @@ def parse_args():
         '--diffusion_condition_strategy', default='cross_attention',
         choices=['cross_attention', 'concat', 'film'],
         help='For diffusion models, this controls conditional embeddings are integrated into the U-NET',
+    )
+    parser.add_argument(
+        '--diffusion_min_signal_rate', type=float, default=DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+        help='Signal rate at the noisiest end of the diffusion schedule (default: %(default)s).',
+    )
+    parser.add_argument(
+        '--diffusion_max_signal_rate', type=float, default=DEFAULT_DIFFUSION_MAX_SIGNAL_RATE,
+        help='Signal rate at the cleanest end of the diffusion schedule (default: %(default)s).',
     )
     parser.add_argument(
         '--diffusion_loss', default='sigmoid',
