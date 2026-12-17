@@ -65,6 +65,31 @@ def sinusoidal_embedding(x, dims=1):
         raise ValueError(f'No support for 4d or more.')
     return embeddings
 
+
+@register_keras_serializable()
+def log_snr_embedding(noise_variances):
+    """Encode one noise level per example, retaining singleton spatial dimensions."""
+    variance = tf.clip_by_value(tf.cast(noise_variances, tf.float32), 1e-7, 1.0 - 1e-7)
+    log_snr = tf.math.log1p(-variance) - tf.math.log(variance)
+    frequencies = tf.exp(tf.linspace(0.0, -math.log(embedding_max_frequency), embedding_dims // 2))
+    angles = log_snr * frequencies
+    return tf.concat([tf.sin(angles), tf.cos(angles)], axis=-1)
+
+
+def _condition_on_noise(x, noise_variances, upsample, adaptive_group_norm):
+    if adaptive_group_norm:
+        embedding = layers.Lambda(log_snr_embedding, dtype="float32")(noise_variances)
+        embedding = layers.Dense(embedding_dims, activation="silu")(embedding)
+        embedding = layers.Dense(embedding_dims, activation="silu")(embedding)
+        return x, embedding
+
+    # Rebuild the input-only conditioning used by earlier checkpoints.
+    embedding = layers.Lambda(sinusoidal_embedding)(noise_variances)
+    size = x.shape[1] if len(x.shape) == 3 else x.shape[1:-1]
+    embedding = upsample(size=size)(embedding)
+    return layers.Concatenate()([x, embedding]), None
+
+
 def get_norm_groups(channels, max_groups=32):
     """Dynamically compute number of groups for GroupNorm based on channel count."""
     for g in [max_groups, 16, 8, 4, 2, 1]:
@@ -184,7 +209,46 @@ class SelfAttention1D(layers.Layer):
 
 
 @register_keras_serializable()
-def residual_block(width, conv, kernel_size, groups=32):
+class AdaptiveGroupNormalization(layers.Layer):
+    """Modulate normalized channels with a block-specific projection of the noise embedding."""
+
+    def __init__(self, groups=32, **kwargs):
+        super().__init__(**kwargs)
+        self.groups = groups
+        self.norm = layers.GroupNormalization(groups=groups, scale=False, center=False)
+
+    def build(self, input_shape):
+        feature_shape, embedding_shape = input_shape
+        self.norm.build(feature_shape)
+        self.projection = layers.Dense(2 * feature_shape[-1])
+        self.projection.build(embedding_shape)
+        super().build(input_shape)
+
+    def call(self, inputs):
+        features, embedding = inputs
+        scale, shift = tf.split(self.projection(embedding), 2, axis=-1)
+        return self.norm(features) * (1.0 + scale) + shift
+
+    def get_config(self):
+        return {**super().get_config(), "groups": self.groups}
+
+
+def _residual_branch(x, width, conv, kernel_size, groups, noise_embedding):
+    groups = get_norm_groups(width, groups)
+    x = layers.GroupNormalization(groups=get_norm_groups(x.shape[-1], groups))(x)
+    x = layers.Activation('silu')(x)
+    x = conv(width, kernel_size=kernel_size, padding="same")(x)
+
+    if noise_embedding is None:
+        x = layers.GroupNormalization(groups=groups)(x)
+    else:
+        x = AdaptiveGroupNormalization(groups=groups)([x, noise_embedding])
+    x = layers.Activation('silu')(x)
+    return conv(width, kernel_size=kernel_size, padding="same")(x)
+
+
+@register_keras_serializable()
+def residual_block(width, conv, kernel_size, groups=32, noise_embedding=None):
     def apply(x):
         # shortcut
         input_channels = x.shape[-1]
@@ -193,30 +257,17 @@ def residual_block(width, conv, kernel_size, groups=32):
         else:
             residual = x
 
-        # Dynamic groups based on channel count
-        num_groups = get_norm_groups(width, groups)
-
-        # first GN → SiLU → Conv
-        x = tf.keras.layers.GroupNormalization(groups=num_groups, axis=-1)(x)
-        x = layers.Activation('silu')(x)
-        x = conv(width, kernel_size=kernel_size, padding="same")(x)
-
-        # second GN → SiLU → Conv
-        x = tf.keras.layers.GroupNormalization(groups=num_groups, axis=-1)(x)
-        x = layers.Activation('silu')(x)
-        x = conv(width, kernel_size=kernel_size, padding="same")(x)
-
-        # merge
-        x = layers.Add()([x, residual])
-        return x
+        x = _residual_branch(x, width, conv, kernel_size, groups, noise_embedding)
+        return layers.Add()([x, residual])
     return apply
 
 @register_keras_serializable()
-def down_block(width, block_depth, conv, pool, kernel_size, groups=32, use_attention=False, attention_heads=8, ndim=2):
+def down_block(width, block_depth, conv, pool, kernel_size, groups=32, use_attention=False, attention_heads=8,
+               ndim=2, noise_embedding=None):
     def apply(x):
         x, skips = x
         for _ in range(block_depth):
-            x = residual_block(width, conv, kernel_size, groups=groups)(x)
+            x = residual_block(width, conv, kernel_size, groups=groups, noise_embedding=noise_embedding)(x)
             skips.append(x)
         # Apply self-attention after residual blocks if enabled
         if use_attention:
@@ -229,13 +280,14 @@ def down_block(width, block_depth, conv, pool, kernel_size, groups=32, use_atten
     return apply
 
 @register_keras_serializable()
-def up_block(width, block_depth, conv, upsample, kernel_size, groups=32, use_attention=False, attention_heads=8, ndim=2):
+def up_block(width, block_depth, conv, upsample, kernel_size, groups=32, use_attention=False, attention_heads=8,
+             ndim=2, noise_embedding=None):
     def apply(x):
         x, skips = x
         x = upsample(size=2)(x)
         for _ in range(block_depth):
             x = layers.Concatenate()([x, skips.pop()])
-            x = residual_block(width, conv, kernel_size, groups=groups)(x)
+            x = residual_block(width, conv, kernel_size, groups=groups, noise_embedding=noise_embedding)(x)
         # Apply self-attention after residual blocks if enabled
         if use_attention:
             if ndim == 2:
@@ -258,7 +310,8 @@ def _available_attention_resolutions(input_shape, widths):
 
 
 @register_keras_serializable()
-def get_network(input_shape, widths, block_depth, kernel_size, attention_resolutions=None, attention_heads=8):
+def get_network(input_shape, widths, block_depth, kernel_size, attention_resolutions=None, attention_heads=8,
+                adaptive_group_norm=True):
     """Build a U-Net with optional self-attention at specified resolutions.
 
     Args:
@@ -270,6 +323,7 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
                               None uses the applicable defaults. An empty list skips these blocks'
                               attention. The bottleneck uses attention at sizes of 32 or less.
         attention_heads: Number of attention heads
+        adaptive_group_norm: Condition every residual block on noise level for new models.
     """
     available = _available_attention_resolutions(input_shape, widths)
     if attention_resolutions is None:
@@ -290,15 +344,8 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
     # Determine dimensionality (1D for ECG, 2D for images)
     ndim = len(input_shape) - 1  # subtract channel dim
 
-    e = layers.Lambda(sinusoidal_embedding)(noise_variances)
-    if len(input_shape) == 2:
-        e = upsample(size=input_shape[-2])(e)
-    else:
-        e = upsample(size=input_shape[:-1], interpolation="nearest")(e)
-
-    print(f'e shape: {e.shape} len {len(input_shape)}')
     x = conv(widths[0], kernel_size=1)(noisy_images)
-    x = layers.Concatenate()([x, e])
+    x, noise_embedding = _condition_on_noise(x, noise_variances, upsample, adaptive_group_norm)
 
     # Track spatial resolution for attention decisions
     current_resolution = input_shape[0]  # Start with input resolution
@@ -309,14 +356,14 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
         use_attention = (current_resolution in attention_resolutions) and ndim <= 2
         x = down_block(
             width, block_depth, conv, pool, kernel_size,
-            use_attention=use_attention, attention_heads=attention_heads, ndim=ndim
+            use_attention=use_attention, attention_heads=attention_heads, ndim=ndim, noise_embedding=noise_embedding,
         )([x, skips])
         current_resolution = current_resolution // 2
 
     # The bottleneck automatically attends whenever its resolution supports attention.
     use_bottleneck_attention = current_resolution in available
     for _ in range(block_depth):
-        x = residual_block(widths[-1], conv, kernel_size)(x)
+        x = residual_block(widths[-1], conv, kernel_size, noise_embedding=noise_embedding)(x)
     if use_bottleneck_attention:
         if ndim == 2:
             x = SelfAttention2D(widths[-1], num_heads=attention_heads)(x)
@@ -329,7 +376,7 @@ def get_network(input_shape, widths, block_depth, kernel_size, attention_resolut
         use_attention = (current_resolution in attention_resolutions) and ndim <= 2
         x = up_block(
             width, block_depth, conv, upsample, kernel_size,
-            use_attention=use_attention, attention_heads=attention_heads, ndim=ndim
+            use_attention=use_attention, attention_heads=attention_heads, ndim=ndim, noise_embedding=noise_embedding,
         )([x, skips])
 
     x = conv(input_shape[-1], kernel_size=1, kernel_initializer="zeros")(x)
@@ -375,6 +422,7 @@ def residual_block_control(
     attention_heads,
     condition_strategy,
     groups: int = 32,
+    noise_embedding=None,
 ):
     def apply(inputs):
         x, control = inputs
@@ -393,18 +441,10 @@ def residual_block_control(
         elif condition_strategy == 'concat':
             x = layers.Concatenate()([x, control])
         elif condition_strategy == 'film':
-            x = condition_layer_film(x, control, width)
+            x = condition_layer_film(x, control, in_channels)
 
-        # ─── GN → SiLU → Conv → GN → SiLU → Conv → Add ───────────
-        x = tf.keras.layers.GroupNormalization(groups=groups, axis=-1)(x)
-        x = layers.Activation('silu')(x)
-        x = conv(width, kernel_size=kernel_size, padding='same')(x)
-        x = tf.keras.layers.GroupNormalization(groups=groups, axis=-1)(x)
-        x = layers.Activation('silu')(x)
-        x = conv(width, kernel_size=kernel_size, padding='same')(x)
-
-        x = layers.Add()([x, residual])
-        return x
+        x = _residual_branch(x, width, conv, kernel_size, groups, noise_embedding)
+        return layers.Add()([x, residual])
 
     return apply
 
@@ -418,6 +458,7 @@ def down_block_control(
     attention_heads,
     condition_strategy,
     groups: int = 32,
+    noise_embedding=None,
 ):
     def apply(inputs):
         x, skips, control = inputs
@@ -429,6 +470,7 @@ def down_block_control(
                 attention_heads,
                 condition_strategy,
                 groups=groups,
+                noise_embedding=noise_embedding,
             )([x, control])
             skips.append(x)
         x = pool(pool_size=2)(x)
@@ -446,6 +488,7 @@ def up_block_control(
     attention_heads,
     condition_strategy,
     groups: int = 32,
+    noise_embedding=None,
 ):
     def apply(inputs):
         x, skips, control = inputs
@@ -459,6 +502,7 @@ def up_block_control(
                 attention_heads,
                 condition_strategy,
                 groups=groups,
+                noise_embedding=noise_embedding,
             )([x, control])
         return x
 
@@ -476,6 +520,7 @@ def get_control_network(
     attention_modulo,
     condition_strategy,
     groups: int = 32,
+    adaptive_group_norm=True,
 ):
     noisy_images = keras.Input(shape=input_shape)
     noise_variances = keras.Input(shape=[1] * len(input_shape))
@@ -483,17 +528,7 @@ def get_control_network(
     control = keras.Input(shape=(control_size,))
 
     x = conv(widths[0], kernel_size=1)(noisy_images)
-    e = layers.Lambda(sinusoidal_embedding)(noise_variances)
-
-    # upsample embeddings & control
-    if len(input_shape) == 2:
-        e = upsample(size=input_shape[-2])(e)
-        c = upsample(size=input_shape[-2])(control[control_idxs])
-    else:
-        e = upsample(size=input_shape[:-1], interpolation="nearest")(e)
-        c = upsample(size=input_shape[:-1])(control[control_idxs])
-
-    x = layers.Concatenate()([x, e])
+    x, noise_embedding = _condition_on_noise(x, noise_variances, upsample, adaptive_group_norm)
 
     skips = []
     # ─── down blocks ────────────────────────────────────────────
@@ -511,9 +546,10 @@ def get_control_network(
                 attention_heads,
                 condition_strategy,
                 groups=groups,
+                noise_embedding=noise_embedding,
             )([x, skips, c2])
         else:
-            x = down_block(width, block_depth, conv, pool, kernel_size)([x, skips])
+            x = down_block(width, block_depth, conv, pool, kernel_size, noise_embedding=noise_embedding)([x, skips])
 
     # ─── bottleneck ────────────────────────────────────────────
     c2 = upsample(size=x.shape[1:-1] if len(input_shape)>2 else x.shape[-2])(control[control_idxs])
@@ -525,13 +561,14 @@ def get_control_network(
             attention_heads,
             condition_strategy,
             groups=groups,
+            noise_embedding=noise_embedding,
         )([x, c2])
 
     # ─── up blocks ──────────────────────────────────────────────
     for i, width in enumerate(reversed(widths[:-1])):
         use_control = (attention_modulo > 1 and (len(widths)-1 - i) % attention_modulo == 0)
         if use_control:
-            up_size = (x.shape[1]*2, x.shape[2]*2) if len(input_shape)==3 else x.shape[-2]*2
+            up_size = skips[-1].shape[1:-1] if len(input_shape) > 2 else skips[-1].shape[1]
             c2 = upsample(size=up_size)(control[control_idxs])
             x = up_block_control(
                 width,
@@ -542,9 +579,10 @@ def get_control_network(
                 attention_heads,
                 condition_strategy,
                 groups=groups,
+                noise_embedding=noise_embedding,
             )([x, skips, c2])
         else:
-            x = up_block(width, block_depth, conv, upsample, kernel_size)([x, skips])
+            x = up_block(width, block_depth, conv, upsample, kernel_size, noise_embedding=noise_embedding)([x, skips])
 
     # ─── final convs ────────────────────────────────────────────
     x = conv(input_shape[-1], kernel_size=1, activation="linear", kernel_initializer="zeros")(x)
@@ -586,8 +624,9 @@ class _DiffusionImageMetrics:
 
 
 class _DiffusionWithImageMetrics(keras.Model):
-    def __init__(self, inspection_image_range=None, **kwargs):
+    def __init__(self, inspection_image_range=None, adaptive_group_norm=True, **kwargs):
         super().__init__(**kwargs)
+        self.adaptive_group_norm = adaptive_group_norm
         self.inspection_image_range = tuple(inspection_image_range) if inspection_image_range is not None else None
         self._image_metrics = None
 
@@ -609,7 +648,11 @@ class _DiffusionWithImageMetrics(keras.Model):
             self.test_function = None
 
     def get_config(self):
-        return {**super().get_config(), "inspection_image_range": self.inspection_image_range}
+        return {
+            **super().get_config(),
+            "inspection_image_range": self.inspection_image_range,
+            "adaptive_group_norm": self.adaptive_group_norm,
+        }
 
     @property
     def _training_metrics(self):
@@ -700,7 +743,7 @@ class DiffusionModel(_DiffusionWithImageMetrics):
         self.network = get_network(
             self.tensor_map.shape, widths, block_depth, kernel_size,
             attention_resolutions=self.attention_resolutions,
-            attention_heads=self.attention_heads
+            attention_heads=self.attention_heads, adaptive_group_norm=self.adaptive_group_norm,
         )
         self.ema_network = keras.models.clone_model(self.network)
 
@@ -748,6 +791,7 @@ class DiffusionModel(_DiffusionWithImageMetrics):
     @classmethod
     def from_config(cls, config):
         config = config.copy()
+        config.setdefault('adaptive_group_norm', False)
         # Older checkpoints used fixed endpoints and did not store them.
         config.setdefault('diffusion_min_signal_rate', 0.02)
         config.setdefault('diffusion_max_signal_rate', 0.98)
@@ -1279,8 +1323,11 @@ class DiffusionController(_DiffusionWithImageMetrics):
             self.control_embed_model = get_control_embed_model(self.output_maps, control_size)
         self.normalizer = layers.Normalization()
         self.normalizer.build((None,) + tuple(self.input_map.shape))
-        self.network = get_control_network(self.input_map.shape, widths, block_depth, conv_x, control_size,
-                                           attention_start, attention_heads, attention_modulo, condition_strategy)
+        self.network = get_control_network(
+            self.input_map.shape, widths, block_depth, conv_x, control_size,
+            attention_start, attention_heads, attention_modulo, condition_strategy,
+            adaptive_group_norm=self.adaptive_group_norm,
+        )
         self.ema_network = keras.models.clone_model(self.network)
         self.use_sigmoid_loss = diffusion_loss == 'sigmoid'
         self.beta = sigmoid_beta
@@ -1325,6 +1372,7 @@ class DiffusionController(_DiffusionWithImageMetrics):
     @classmethod
     def from_config(cls, config):
         config = config.copy()
+        config.setdefault('adaptive_group_norm', False)
         config.setdefault('diffusion_min_signal_rate', 0.02)
         config.setdefault('diffusion_max_signal_rate', 0.98)
         config['tensor_map'] = _deserialize_tensor_map_for_diffusion(config['tensor_map'])
