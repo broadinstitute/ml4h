@@ -440,38 +440,30 @@ def train_diffusion_control_model(args, supervised=False):
 
 
 def test_diffusion_control_model(args, unconditioned=False, supervised=False):
-    if unconditioned:
-        model = _make_diffusion_model(args)
-        model.build(model.network.input_shape)
-    elif supervised:
-        supervised_model, _, _, _ = make_multimodal_multitask_model(**args.__dict__)
-        model = DiffusionController(
-            args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-            args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
-            args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, supervised_model, args.supervision_scalar,
-            diffusion_min_signal_rate=args.diffusion_min_signal_rate,
-            diffusion_max_signal_rate=args.diffusion_max_signal_rate,
-        )
+    checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
+    model_path = checkpoint_path + '.keras'
+    if os.path.isfile(model_path):
+        model = keras.models.load_model(model_path, compile=False)
+        logging.info(f'Loaded diffusion model checkpoint at: {model_path}')
+    elif unconditioned:
+        raise FileNotFoundError(f'Diffusion checkpoint not found at {model_path}')
     else:
+        legacy_weights = os.path.exists(checkpoint_path + '.index')
+        supervised_model = None
+        if supervised:
+            supervised_model, _, _, _ = make_multimodal_multitask_model(**args.__dict__)
         model = DiffusionController(
             args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
             args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
             args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model,
+            supervisor=supervised_model, supervision_scalar=args.supervision_scalar,
+            adaptive_group_norm=not legacy_weights,
             diffusion_min_signal_rate=args.diffusion_min_signal_rate,
             diffusion_max_signal_rate=args.diffusion_max_signal_rate,
         )
-
-    checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
-    if unconditioned:
-        checkpoint_path += '.keras'
-        if not os.path.isfile(checkpoint_path):
-            raise FileNotFoundError(f'Diffusion checkpoint not found at {checkpoint_path}')
-        model = keras.models.load_model(checkpoint_path, compile=False)
-        logging.info(f'Loaded diffusion model checkpoint at: {checkpoint_path}')
-    else:
         loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
         model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
-        if os.path.exists(checkpoint_path+'.index'):
+        if legacy_weights:
             model.load_weights(checkpoint_path)
             logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
         else:
