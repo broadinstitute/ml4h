@@ -25,8 +25,11 @@ from collections import defaultdict
 from typing import Set, Dict, List, Optional, Tuple
 
 from ml4h.logger import load_config
-from ml4h.TensorMap import TensorMap, TimeSeriesOrder
-from ml4h.defines import IMPUTATION_RANDOM, IMPUTATION_MEAN
+from ml4h.TensorMap import TensorMap, TimeSeriesOrder, Interpretation
+from ml4h.defines import (
+    DEFAULT_ATTENTION_RESOLUTIONS, DEFAULT_DIFFUSION_MAX_SIGNAL_RATE, DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+    IMPUTATION_RANDOM, IMPUTATION_MEAN,
+)
 from ml4h.tensormap.mgb.dynamic import make_mgb_dynamic_tensor_maps
 from ml4h.tensormap.tensor_map_maker import generate_categorical_tensor_map_from_file, \
     generate_latent_tensor_map_from_file
@@ -275,6 +278,12 @@ def parse_args():
     parser.add_argument('--hd5_as_text', default=None, help='Path prefix for a TensorMap to learn language models from flattened HD5 arrays.')
     parser.add_argument('--attention_heads', default=4, type=int, help='Number of attention heads in Multi-headed attention layers')
     parser.add_argument(
+        '--attention_resolutions', nargs='*', type=int, default=list(DEFAULT_ATTENTION_RESOLUTIONS),
+        help='Sequence lengths or image heights for self-attention in the unconditional diffusion U-Net '
+             '(default: %(default)s). Pass the flag without sizes to skip down/up block attention. '
+             'Bottleneck attention is automatic at sizes of 32 or less.',
+    )
+    parser.add_argument(
         '--attention_window', default=4, type=int,
         help='For diffusion models, when U-Net representation size is smaller than attention_window '
              'Cross-Attention is applied',
@@ -290,8 +299,18 @@ def parse_args():
         help='For diffusion models, this controls conditional embeddings are integrated into the U-NET',
     )
     parser.add_argument(
+        '--diffusion_min_signal_rate', type=float, default=DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
+        help='Signal rate at the noisiest end of the diffusion schedule (default: %(default)s).',
+    )
+    parser.add_argument(
+        '--diffusion_max_signal_rate', type=float, default=DEFAULT_DIFFUSION_MAX_SIGNAL_RATE,
+        help='Signal rate at the cleanest end of the diffusion schedule (default: %(default)s).',
+    )
+    parser.add_argument(
         '--diffusion_loss', default='sigmoid',
-        help='Loss function to use for diffusion models. Can be sigmoid, mean_absolute_error, or mean_squared_error',
+        help='Diffusion loss: sigmoid (batch-weighted), sigmoid_per_image, '
+             'sigmoid_per_image_matched (matches sigmoid in expectation), '
+             'mean_absolute_error, or mean_squared_error. Per-image losses require unconditional diffusion.',
     )
     parser.add_argument(
         '--sigmoid_beta', default=-3, type=float,
@@ -315,6 +334,16 @@ def parse_args():
     parser.add_argument(
          '--transformer_label_file', help='File with target labels for transformers',
     )
+    parser.add_argument('--transformer_test_file', help='Held-out parquet file for train_transformer_for_survival.')
+    parser.add_argument('--survival_phecode', help='Phecode string used in the parquet diagnosis column (<phecode>__start_date).')
+    parser.add_argument('--survival_intervals', default=20, type=int, help='Number of discrete survival intervals.')
+    parser.add_argument('--survival_days_window', default=3650, type=int, help='Survival prediction horizon in days.')
+    parser.add_argument('--survival_test_blanking_days', default=0, type=int,
+                        help='Keep test input dates strictly before diagnosis minus this many calendar days, '
+                             'up to transformer_max_size rows. Exclude participants with no eligible input days.')
+    parser.add_argument('--survival_num_curves', default=64, type=int, help='Maximum number of individual survival curves to plot.')
+    parser.add_argument('--survival_bootstraps', default=1000, type=int,
+                        help='Participant bootstrap replicates for the survival C-index 95%% CI; 0 disables it. Uses random_seed.')
     parser.add_argument(
          '--transformer_size', default=64, type=int,
          help='Number of output neurons in Transformer encoders and decoders, '
@@ -396,13 +425,20 @@ def parse_args():
     # Run specific and debugging arguments
     parser.add_argument('--id', default='no_id', help='Identifier for this run, user-defined string to keep experiments organized.')
     parser.add_argument('--random_seed', default=12878, type=int, help='Random seed to use throughout run.  Always use np.random.')
-    parser.add_argument('--write_pngs', default=False, action='store_true', help='Write pngs of slices.')
+    parser.add_argument(
+        '--write_pngs', default=False, action='store_true',
+        help='Write PNGs of slices or save diffusion samples to learning_generations after each epoch.',
+    )
     parser.add_argument('--dpi', default=300, type=int, help='Dots per inch of figures made in plots.py')
     parser.add_argument('--plot_width', default=6, type=int, help='Width in inches of figures made in plots.py')
     parser.add_argument('--plot_height', default=6, type=int, help='Height in inches of figures made in plots.py')
     parser.add_argument('--debug', default=False, action='store_true', help='Run in debug mode.')
     parser.add_argument('--eager', default=False, action='store_true', help='Run tensorflow functions in eager execution mode (helpful for debugging).')
-    parser.add_argument('--inspect_model', default=False, action='store_true', help='Plot model architecture, measure inference and training speeds.')
+    parser.add_argument(
+        '--inspect_model', default=False, action='store_true',
+        help='Plot model architecture and measure inference and training speeds. '
+             'For 2D image diffusion models, report KID and FID during evaluation.',
+    )
     parser.add_argument('--inspect_show_labels', default=True, action='store_true', help='Plot model architecture with labels for each layer.')
     parser.add_argument('--alpha', default=0.5, type=float, help='Alpha transparency for t-SNE plots must in [0.0-1.0].')
     parser.add_argument('--plot_mode', default='clinical', choices=['clinical', 'full'], help='ECG view to plot for mgb ECGs.')
@@ -627,14 +663,14 @@ def _process_args(args):
         args.tensor_maps_in.append(input_map)
         args.tensor_maps_out.append(output_map)
 
-    # if len(args.latent_input_files) > 0:
-    #     new_pairs = []
-    #     for lif in args.latent_input_files:
-    #         tm = generate_latent_tensor_map_from_file(lif, args.input_tensors.pop(0))
-    #         args.tensor_maps_in.append(tm)
-    #         new_pairs.append(tm)
-    #     if len(args.pairs) > 0:
-    #         args.pairs = [new_pairs]
+    if len(args.latent_input_files) > 0:
+        new_pairs = []
+        for lif in args.latent_input_files:
+            tm = generate_latent_tensor_map_from_file(lif, args.input_tensors.pop(0))
+            args.tensor_maps_in.append(tm)
+            new_pairs.append(tm)
+        if len(args.pairs) > 0:
+            args.pairs = [new_pairs]
 
     args.tensor_maps_in.extend([tensormap_lookup(it, args.tensormap_prefix) for it in args.input_tensors])
 
@@ -662,13 +698,31 @@ def _process_args(args):
                 ),
             )
 
-    # if len(args.latent_output_files) > 0:
-    #     for lof in args.latent_output_files:
-    #         args.tensor_maps_out.append(
-    #             generate_latent_tensor_map_from_file(lof, args.output_tensors.pop(0)),
-    #         )
+    if len(args.latent_output_files) > 0:
+        for lof in args.latent_output_files:
+            args.tensor_maps_out.append(
+                generate_latent_tensor_map_from_file(lof, args.output_tensors.pop(0)),
+            )
 
     args.tensor_maps_out.extend([tensormap_lookup(ot, args.tensormap_prefix) for ot in args.output_tensors])
+    if args.mode == 'train_transformer_for_survival':
+        if not args.survival_phecode or not args.transformer_input_file or not args.transformer_test_file:
+            raise ValueError('train_transformer_for_survival requires --survival_phecode, '
+                             '--transformer_input_file and --transformer_test_file.')
+        if args.tensor_maps_out:
+            raise ValueError('Use --survival_phecode instead of --output_tensors for train_transformer_for_survival.')
+        if min(args.survival_intervals, args.survival_days_window) <= 0:
+            raise ValueError('Survival intervals and horizon must be positive.')
+        if args.survival_test_blanking_days < 0:
+            raise ValueError('survival_test_blanking_days must be nonnegative.')
+        if args.survival_num_curves < 0:
+            raise ValueError('survival_num_curves must be nonnegative.')
+        if args.survival_bootstraps < 0:
+            raise ValueError('survival_bootstraps must be nonnegative.')
+        args.tensor_maps_out.append(TensorMap(
+            args.survival_phecode, Interpretation.SURVIVAL_CURVE,
+            shape=(2 * args.survival_intervals,), days_window=args.survival_days_window,
+        ))
     args.tensor_maps_out = parent_sort(args.tensor_maps_out)
     args.tensor_maps_protected = [tensormap_lookup(it, args.tensormap_prefix) for it in args.protected_tensors]
 

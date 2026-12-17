@@ -134,6 +134,44 @@ def make_voltage(exact_length = False):
     return get_voltage_from_file
 
 
+def _random_ecg_from_file(tm: TensorMap, hd5: h5py.File, dependents=None) -> np.ndarray:
+    """Sample one recording per read and standardize across all leads and time points."""
+    recordings = hd5[tm.path_prefix]
+    # _get_ecg_dates caches its selection by patient across reads.
+    recording = recordings[np.random.choice(list(recordings))]
+    ecg = np.empty(tm.shape, dtype=np.float32)
+    for lead, channel in tm.channel_map.items():
+        dataset = recording[lead]
+        voltage = decompress_data(dataset[()], dtype=dataset.attrs['dtype'])
+        if len(voltage) != tm.shape[0]:
+            voltage = np.interp(
+                np.linspace(0, 1, tm.shape[0]),
+                np.linspace(0, 1, len(voltage)),
+                voltage,
+            )
+        ecg[:, channel] = voltage
+    ecg -= ecg.mean()
+    ecg /= ecg.std() + 1e-6
+    return ecg
+
+
+def _random_ecg_map(samples: int) -> TensorMap:
+    return TensorMap(
+        f'ecg_{samples}_std',
+        Interpretation.CONTINUOUS,
+        shape=(samples, len(ECG_REST_AMP_LEADS)),
+        channel_map=ECG_REST_AMP_LEADS,
+        path_prefix=PARTNERS_PREFIX,
+        tensor_from_file=_random_ecg_from_file,
+        cacheable=False,
+        time_series_order=TimeSeriesOrder.RANDOM,
+    )
+
+
+ecg_5000_std = _random_ecg_map(5000)
+ecg_4096_std = _random_ecg_map(4096)
+
+
 def voltage_stat(tm, hd5, dependents={}):
     ecg_dates = _get_ecg_dates(tm, hd5)
     dynamic, shape = _is_dynamic_shape(tm, len(ecg_dates))

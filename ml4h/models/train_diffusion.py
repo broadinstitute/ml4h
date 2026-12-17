@@ -16,7 +16,18 @@ from ml4h.plots import plot_metric_history, plot_roc
 from ml4h.metrics import coefficient_of_determination, calculate_kid, calculate_fid
 from ml4h.models.model_factory import make_multimodal_multitask_model
 from ml4h.models.diffusion_blocks import DiffusionModel, DiffusionController
+from ml4h.tensormap.face_age import face_image_std_224
 from ml4h.tensor_generators import test_train_valid_tensor_generators, big_batch_from_minibatch_generator
+
+
+def _make_diffusion_model(args):
+    return DiffusionModel(
+        args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
+        args.diffusion_loss, args.sigmoid_beta, args.inspect_model,
+        attention_resolutions=args.attention_resolutions,
+        diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+        diffusion_max_signal_rate=args.diffusion_max_signal_rate,
+    )
 
 
 class LoggingModelCheckpoint(tf.keras.callbacks.ModelCheckpoint):
@@ -36,13 +47,6 @@ class LoggingModelCheckpoint(tf.keras.callbacks.ModelCheckpoint):
 
 
 def train_diffusion_model(args):
-    generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
-    batch = next(iter(generate_train))
-    for k in batch[0]:
-        logging.info(f"input {k} {batch[0][k].shape}")
-    for k in batch[1]:
-        logging.info(f"label {k} {batch[1][k].shape}")
-
     run_dir = os.path.join(args.output_folder, args.id)
     os.makedirs(run_dir, exist_ok=True)
     checkpoint_path = os.path.join(run_dir, f"{args.id}.keras")
@@ -57,18 +61,24 @@ def train_diffusion_model(args):
     checkpoint_exists = os.path.exists(checkpoint_path)
     if checkpoint_exists:
         model = keras.models.load_model(checkpoint_path)
+        model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
         logging.info(f'Loaded full model checkpoint, including optimizer state, from: {checkpoint_path}')
     else:
-        model = DiffusionModel(
-            args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-            args.diffusion_loss, args.sigmoid_beta, args.inspect_model, attention_resolutions=[32, 16, 8],
-        )
+        model = _make_diffusion_model(args)
         model.compile(
             optimizer=tf.keras.optimizers.AdamW(
                 learning_rate=args.learning_rate, weight_decay=1e-4,
             ),
             loss=keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError(),
         )
+
+    generate_train, generate_valid, generate_test = test_train_valid_tensor_generators(**args.__dict__)
+    batch = next(iter(generate_train))
+    for k in batch[0]:
+        logging.info(f"input {k} {batch[0][k].shape}")
+    for k in batch[1]:
+        logging.info(f"label {k} {batch[1][k].shape}")
+    if not checkpoint_exists:
         images = batch[0][model.tensor_map.input_name()]
         noise_rates = tf.zeros(
             [model.batch_size] + [1] * model.tensor_map.axes(),
@@ -104,7 +114,9 @@ def train_diffusion_model(args):
         #     layer_range=None,
         #     show_layer_activations=False,
         # )
-        prefix_value = f'{args.output_folder}{args.id}/learning_generations/'
+
+    if args.write_pngs:
+        prefix_value = os.path.join(run_dir, 'learning_generations')
         if model.tensor_map.axes() == 2:
             plot_partial = partial(model.plot_ecgs, reseed=args.random_seed, prefix=prefix_value)
         else:
@@ -134,6 +146,7 @@ def train_diffusion_model(args):
         callbacks=callbacks,
     )
     model = keras.models.load_model(checkpoint_path)
+    model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
     plot_metric_history(history, args.training_steps, args.id, os.path.dirname(checkpoint_path))
     if args.inspect_model:
         metrics = model.evaluate(generate_test, batch_size=args.batch_size, steps=args.test_steps, return_dict=True)
@@ -281,6 +294,7 @@ def train_diffusion_control_model(args, supervised=False):
     checkpoint_exists = os.path.exists(checkpoint_path)
     if checkpoint_exists:
         model = keras.models.load_model(checkpoint_path)
+        model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
         logging.info(f'Loaded full model checkpoint, including optimizer state, from: {checkpoint_path}')
     else:
         if supervised:
@@ -290,12 +304,16 @@ def train_diffusion_control_model(args, supervised=False):
                 args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
                 args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, supervised_model, args.supervision_scalar,
                 args.encoder_file,
+                diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+                diffusion_max_signal_rate=args.diffusion_max_signal_rate,
             )
         else:
             model = DiffusionController(
                 args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
                 args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
                 args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, encoder_file=args.encoder_file,
+                diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+                diffusion_max_signal_rate=args.diffusion_max_signal_rate,
             )
 
         model.compile(
@@ -349,8 +367,9 @@ def train_diffusion_control_model(args, supervised=False):
         #     layer_range=None,
         #     show_layer_activations=True,
         # )
-        prefix_value = f'{args.output_folder}{args.id}/learning_generations/'
-        # Create a partial function with reseed and prefix pre-filled
+
+    if args.write_pngs:
+        prefix_value = os.path.join(run_dir, 'learning_generations')
         if model.input_map.axes() == 2:
             plot_partial = partial(model.plot_ecgs, reseed=args.random_seed, prefix=prefix_value)
         else:
@@ -381,6 +400,7 @@ def train_diffusion_control_model(args, supervised=False):
     )
     plot_metric_history(history, args.training_steps, args.id, os.path.dirname(checkpoint_path))
     model = keras.models.load_model(checkpoint_path)
+    model.configure_inspection(args.inspect_model, args.tensor_maps_in[0])
     if args.encoder_file is not None:
         model.control_embed_model.save(args.encoder_file)
         logging.info(f'Saved diffusion optimized encoder at: {args.encoder_file}')
@@ -420,40 +440,43 @@ def train_diffusion_control_model(args, supervised=False):
 
 
 def test_diffusion_control_model(args, unconditioned=False, supervised=False):
-    _, _, generate_test = test_train_valid_tensor_generators(**args.__dict__)
-    if unconditioned:
-        model = DiffusionModel(args.tensor_maps_in[0], args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-                               args.diffusion_loss, args.sigmoid_beta, args.inspect_model)
-    elif supervised:
-        supervised_model, _, _, _ = make_multimodal_multitask_model(**args.__dict__)
-        model = DiffusionController(
-            args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
-            args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
-            args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model, supervised_model, args.supervision_scalar,
-        )
+    checkpoint_path = os.path.join(args.output_folder, args.id, args.id)
+    model_path = checkpoint_path + '.keras'
+    if os.path.isfile(model_path):
+        model = keras.models.load_model(model_path, compile=False)
+        logging.info(f'Loaded diffusion model checkpoint at: {model_path}')
+    elif unconditioned:
+        raise FileNotFoundError(f'Diffusion checkpoint not found at {model_path}')
     else:
+        legacy_weights = os.path.exists(checkpoint_path + '.index')
+        supervised_model = None
+        if supervised:
+            supervised_model, _, _, _ = make_multimodal_multitask_model(**args.__dict__)
         model = DiffusionController(
             args.tensor_maps_in[0], args.tensor_maps_out, args.batch_size, args.dense_blocks, args.block_size, args.conv_x,
             args.dense_layers[0], args.attention_window, args.attention_heads, args.attention_modulo, args.diffusion_loss,
             args.sigmoid_beta, args.diffusion_condition_strategy, args.inspect_model,
+            supervisor=supervised_model, supervision_scalar=args.supervision_scalar,
+            adaptive_group_norm=not legacy_weights,
+            diffusion_min_signal_rate=args.diffusion_min_signal_rate,
+            diffusion_max_signal_rate=args.diffusion_max_signal_rate,
         )
-
-    loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
-    model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
-    checkpoint_path = f"{args.output_folder}{args.id}/{args.id}"
-    if os.path.exists(checkpoint_path+'.index'):
-        model.load_weights(checkpoint_path)
-        logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
-    else:
-        logging.warning(f'Testing a random model?! No checkpoint at: {checkpoint_path}')
+        loss = keras.losses.MeanAbsoluteError() if args.diffusion_loss == 'mean_absolute_error' else keras.losses.MeanSquaredError()
+        model.compile(optimizer=tf.keras.optimizers.AdamW(learning_rate=args.learning_rate, weight_decay=1e-4), loss=loss)
+        if legacy_weights:
+            model.load_weights(checkpoint_path)
+            logging.info(f'Loaded weights from model checkpoint at: {checkpoint_path}')
+        else:
+            logging.warning(f'Testing a random model?! No checkpoint at: {checkpoint_path}')
 
     kid_values = []
     fid_values = []
+    _, _, generate_test = test_train_valid_tensor_generators(**args.__dict__)
+    test_batches = iter(generate_test)
     for i in range(args.test_steps):
-        batch = next(generate_test)
-        for k in batch[0]:
-            feature_batch = batch[0][k]
-        model.normalizer.adapt(feature_batch)
+        batch = next(test_batches)
+        feature_map = model.tensor_map if unconditioned else model.input_map
+        feature_batch = batch[0][feature_map.input_name()]
         if unconditioned:
             generated_images = model.generate(num_images=args.batch_size, diffusion_steps=50)
         else:

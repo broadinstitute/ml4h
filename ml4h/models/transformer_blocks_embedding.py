@@ -1,4 +1,5 @@
 import logging
+import os
 import warnings
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -676,6 +677,7 @@ def build_embedding_transformer(
         num_classes=None,
         label_weights=None,
         use_positional_embedding=False,
+        survival_tensor_maps=None,
 ):
     """
     Build an embedding transformer model.
@@ -691,6 +693,7 @@ def build_embedding_transformer(
             to each token before the transformer blocks.
     """
     categorical_targets = categorical_targets or []
+    survival_tensor_maps = survival_tensor_maps or []
     if categorical_targets and num_classes is None:
         raise ValueError(
             "num_classes must be specified when using categorical_targets. "
@@ -769,6 +772,10 @@ def build_embedding_transformer(
         outputs[t] = layers.Dense(1, activation='sigmoid', name=t)(h)
     for t in categorical_targets:
         outputs[t] = layers.Dense(num_classes, activation='softmax', name=t)(h)
+    for tm in survival_tensor_maps:
+        outputs[tm.output_name()] = layers.Dense(
+            tm.shape[0], activation=tm.activation, name=tm.output_name(),
+        )(h)
 
     if view2id is not None:
         model_inputs = {'view': inp_view, 'num': inp_num, 'mask': inp_mask}
@@ -787,6 +794,7 @@ def build_embedding_transformer(
 
     # Losses / metrics
     losses = {t: 'mse' for t in regression_targets}
+    losses.update({tm.output_name(): tm.loss for tm in survival_tensor_maps})
     for t in binary_targets:
         if binary_class_prevalences is not None and t in binary_class_prevalences:
             prevalence = binary_class_prevalences[t]
@@ -819,6 +827,40 @@ def build_embedding_transformer(
     )
 
     return model, model_explain
+
+
+def build_survival_transformer(args, feature_cols, tm):
+    """Build the parquet survival model using the shared transformer CLI settings."""
+    if not tm.is_survival_curve():
+        raise ValueError('Expected a SURVIVAL_CURVE output.')
+    if args.model_file and os.fspath(args.model_file).lower().endswith('.keras'):
+        model = keras.models.load_model(args.model_file, compile=False)
+        if not isinstance(model.input, dict) or set(model.input) != {'num', 'mask'}:
+            raise ValueError('Saved survival transformer must have num and mask inputs.')
+        if (tuple(model.input['num'].shape[1:]) != (args.transformer_max_size, len(feature_cols))
+                or tuple(model.input['mask'].shape[1:]) != (args.transformer_max_size,)):
+            raise ValueError('Saved model context size/features do not match the requested data.')
+        if (not isinstance(model.output, dict) or set(model.output) != {tm.output_name()}
+                or tuple(model.output[tm.output_name()].shape[1:]) != tm.shape):
+            raise ValueError('Saved model output does not match the survival TensorMap.')
+        logging.info('Loaded survival transformer from %s', args.model_file)
+        return model
+    if args.attention_heads <= 0 or args.transformer_size < args.attention_heads:
+        raise ValueError('Transformer size must be at least the positive number of attention heads.')
+    model, _ = build_embedding_transformer(
+        input_numeric_cols=feature_cols, regression_targets=[], binary_targets=[],
+        max_len=args.transformer_max_size,
+        emb_dim=args.transformer_scalar_embed,
+        token_hidden=args.transformer_latent_embed,
+        transformer_dim=args.transformer_size,
+        num_heads=args.attention_heads,
+        num_layers=args.transformer_layers,
+        dropout=args.transformer_dropout_rate,
+        view2id=None, learning_rate=args.learning_rate,
+        use_positional_embedding=args.transformer_positional_embedding,
+        survival_tensor_maps=[tm],
+    )
+    return model
 
 
 def _safe_metric_score(
@@ -974,16 +1016,26 @@ def evaluate_multitask_on_dataset(
     verbose=True,
     n_bootstraps=1000,
     bootstrap_seed=METRIC_BOOTSTRAP_SEED,
+    categorical_targets=None,
 ):
     """Evaluate a multitask model and return score rows with 95% bootstrap CIs.
 
     Each row in the returned performance data includes CI_95_lower,
-    CI_95_upper, and n. Binary target rows also include n_positive.
+    CI_95_upper, and n. Binary and per-class rows also include n_positive.
+    Categorical targets use sparse, zero-based class labels and probability
+    matrices. Each class has a task named <target>_class_<index> with one-vs-rest
+    auROC, auPRC, and ACC, plus percentage prevalence. Per-class ACC compares
+    membership in that class with the model's argmax class decision. Overall
+    multiclass ACC is also reported under the original target name. Undefined
+    AUROC scores (including absent classes) are NaN; undefined bootstrap
+    replicates are excluded.
     """
+    categorical_targets = categorical_targets or []
+    targets = regression_targets + binary_targets + categorical_targets
     # Accumulators
-    y_true = {t: [] for t in regression_targets + binary_targets}
-    y_pred = {t: [] for t in regression_targets + binary_targets}
-    w = {t: [] for t in regression_targets + binary_targets}
+    y_true = {t: [] for t in targets}
+    y_pred = {t: [] for t in targets}
+    w = {t: [] for t in targets}
     performance_data = []
     rng = np.random.RandomState(bootstrap_seed)
 
@@ -999,8 +1051,10 @@ def evaluate_multitask_on_dataset(
                     wt = sw[t].numpy().flatten()
                     w[t].append(wt)
 
-                    # outs[t] shape: (batch_size, 1) -> flatten to (batch_size,)
-                    yp = outs[t].numpy().flatten()
+                    # Preserve the class axis for categorical probabilities.
+                    yp = outs[t].numpy()
+                    if t not in categorical_targets:
+                        yp = yp.flatten()
                     y_pred[t].append(yp)
         else:
             it = iter(dataset)
@@ -1018,8 +1072,10 @@ def evaluate_multitask_on_dataset(
                     wt = sw[t].numpy().flatten()
                     w[t].append(wt)
 
-                    # outs[t] shape: (batch_size, 1) -> flatten to (batch_size,)
-                    yp = outs[t].numpy().flatten()
+                    # Preserve the class axis for categorical probabilities.
+                    yp = outs[t].numpy()
+                    if t not in categorical_targets:
+                        yp = yp.flatten()
                     y_pred[t].append(yp)
 
     _consume()
@@ -1128,6 +1184,49 @@ def evaluate_multitask_on_dataset(
         performance_data.append(
             _performance_data_row(name, t, "auPRC", auprc, auprc_ci, n, n_positive)
         )
+    # Categorical tasks: evaluate each output class against all other classes.
+    for t in categorical_targets:
+        if y_true[t].size == 0:
+            continue
+        msk = (w[t] > 0) & np.isfinite(y_true[t]) & np.isfinite(y_pred[t]).all(axis=1)
+        if not msk.any():
+            continue
+        yt = y_true[t][msk].astype("int32")
+        prob = y_pred[t][msk]
+        predicted_class = prob.argmax(axis=1)
+        n = len(yt)
+        for class_index in range(prob.shape[1]):
+            task = f"{t}_class_{class_index}"
+            truth = (yt == class_index).astype("int32")
+            n_positive = int(truth.sum())
+            for metric_name, metric, prediction in (
+                ("auROC", roc_auc_score, prob[:, class_index]),
+                ("auPRC", average_precision_score, prob[:, class_index]),
+                ("ACC", accuracy_score, predicted_class == class_index),
+            ):
+                score = _safe_metric_score(metric, truth, prediction)
+                ci = _bootstrap_metric_confidence_interval(
+                    truth, prediction, metric, rng, n_bootstraps,
+                )
+                row = _performance_data_row(name, task, metric_name, score, ci, n, n_positive)
+                row["prevalence"] = 100.0 * n_positive / n
+                performance_data.append(row)
+                if verbose:
+                    logging.info(
+                        f"{task:30s}  {metric_name}: {score:.4f}  "
+                        f"95% CI: ({ci[0]:.4f}, {ci[1]:.4f})  n: {n}  "
+                        f"n_positive: {n_positive}  prevalence: {row['prevalence']:.2f}%"
+                    )
+        acc = _safe_metric_score(accuracy_score, yt, predicted_class)
+        acc_ci = _bootstrap_metric_confidence_interval(
+            yt, predicted_class, accuracy_score, rng, n_bootstraps,
+        )
+        performance_data.append(_performance_data_row(name, t, "ACC", acc, acc_ci, n))
+        if verbose:
+            logging.info(
+                f"{t:30s}  ACC: {acc:.4f}  "
+                f"95% CI: ({acc_ci[0]:.4f}, {acc_ci[1]:.4f})  n: {n}"
+            )
     if verbose:
         logging.info("\n=== Evaluation on dataset ===")
         for t in regression_targets:
