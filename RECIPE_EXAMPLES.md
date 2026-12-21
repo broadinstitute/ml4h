@@ -175,6 +175,18 @@ Use `age_tmap.rescale(prediction)` to recover days.
 Keep the explicit MGB ECG prefix to select the random recording loader.
 This example starts a new model.
 
+Choose one of these 12-lead inputs with `--input_tensors`.
+
+| TensorMap | Preprocessing after resampling to 5,000 samples |
+| --- | --- |
+| `ecg_5000_std` | Standardize across all leads and time points. |
+| `ecg_5000_mv_clipped` | Divide by 1,000 to get millivolts and clip to ±20 mV. |
+| `ecg_5000_mv_butterworth` | Apply a zero-phase Butterworth bandpass to each lead, then convert to millivolts and clip to ±20 mV. |
+
+The filter uses a fourth-order Butterworth design with cutoffs at 0.5 and
+40 Hz, applied forward and backward. It assumes a 10-second ECG (500 Hz
+after resampling).
+
 ```bash
 python -m ml4h.recipes \
   --mode train --tensors /mnt/disks/ecg-rest-mgb-updated/ecg_mgh_hd5s_updated/ \
