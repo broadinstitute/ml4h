@@ -163,6 +163,32 @@ python ml4h/recipes.py --mode train --input_tensors mnist.mnist_image --output_t
 Now we can see the metrics changing over epochs of training in 
 `/train_runs/mnist_train_swish_dropout/metric_history_mnist_train_swish_dropout.png`.
 
+#### Regress age from an MGH ECG
+
+Use one HD5 file per patient named `<sample_id>.hd5` and three disjoint CSVs
+with sample IDs in the first column. The linker TSV supplied with `--app_csv`
+provides the first nonempty `DOB` for each integer `sample_id`. Each read samples
+one recording from `partners_ecg_rest` and computes age in whole days at that
+recording's timestamp. The model predicts `(age_in_days - 18100) / 5872`.
+Use `age_tmap.rescale(prediction)` to recover days.
+
+Keep the explicit MGB ECG prefix to select the random recording loader.
+This example starts a new model.
+
+```bash
+python -m ml4h.recipes \
+  --mode train --tensors /mnt/disks/ecg-rest-mgb-updated/ecg_mgh_hd5s_updated/ \
+  --input_tensors ecg_5000_std --output_tensors age_tmap --tensormap_prefix ml4h.tensormap.mgb.ecg \
+  --app_csv /work/data/TEMP_FILETRANSFER/c3po_linkers_with_mgh_ecg_datetimes_echonlp.tsv \
+  --train_csv /home/sam/ecgs2age/ecg2age_train.csv \
+  --test_csv /home/sam/ecgs2age/ecg2age_test.csv \
+  --valid_csv /home/sam/ecgs2age/ecg2age_valid.csv \
+  --activation swish --block_size 5 --conv_width 71 --conv_layers 64 --pool_type max \
+  --dense_blocks 64 48 32 --dense_layers 256 --learning_rate 0.00001 \
+  --training_steps 200 --validation_steps 24 --epochs 115 --patience 48 --batch_size 12 \
+  --random_seed 123 --num_workers 0 --id ecg2age_mgh --output_folder ./runs/
+```
+
 ### test
 Now let's look at the test set performance of the second model we trained.
 

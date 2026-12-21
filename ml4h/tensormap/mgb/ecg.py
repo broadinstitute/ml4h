@@ -20,6 +20,7 @@ YEAR_DAYS = 365.26
 INCIDENCE_CSV = '/media/erisone_snf13/lc_outcomes.csv'
 CARDIAC_SURGERY_OUTCOMES_CSV = '/data/sts-data/mgh-preop-ecg-outcome-labels.csv'
 PARTNERS_PREFIX = 'partners_ecg_rest'
+_ECG_DATETIME_KEY = 'partners_ecg_rest_datetime'
 
 
 def _hd5_filename_to_mrn_int(filename: str) -> int:
@@ -138,7 +139,11 @@ def _random_ecg_from_file(tm: TensorMap, hd5: h5py.File, dependents=None) -> np.
     """Sample one recording per read and standardize across all leads and time points."""
     recordings = hd5[tm.path_prefix]
     # _get_ecg_dates caches its selection by patient across reads.
-    recording = recordings[np.random.choice(list(recordings))]
+    ecg_date = str(np.random.choice(list(recordings)))
+    if dependents is not None:
+        # Both training loaders share this dictionary only within one sample.
+        dependents[_ECG_DATETIME_KEY] = ecg_date
+    recording = recordings[ecg_date]
     ecg = np.empty(tm.shape, dtype=np.float32)
     for lead, channel in tm.channel_map.items():
         dataset = recording[lead]
@@ -170,6 +175,38 @@ def _random_ecg_map(samples: int) -> TensorMap:
 
 ecg_5000_std = _random_ecg_map(5000)
 ecg_4096_std = _random_ecg_map(4096)
+
+
+age_tmap = TensorMap(
+    'age',
+    Interpretation.CONTINUOUS,
+    channel_map={'age': 0},
+    normalization=Standardize(mean=18100, std=5872),
+    cacheable=False,
+)
+
+
+def age_map_from_tsv(app_csv: str) -> TensorMap:
+    """Bind the notebook's DOB lookup to this run without changing the module-level map."""
+    if not app_csv:
+        raise ValueError('age_tmap requires --app_csv with tab-separated sample_id and DOB columns.')
+    df = pd.read_csv(app_csv, sep='\t', usecols=['sample_id', 'DOB'], dtype={'sample_id': int})
+    birth_dates = pd.to_datetime(df.groupby('sample_id', sort=False)['DOB'].first()).dropna()
+    if birth_dates.empty:
+        raise ValueError('No dates of birth found in --app_csv.')
+
+    def age_from_file(tm, hd5, dependents=None):
+        if not dependents or _ECG_DATETIME_KEY not in dependents:
+            raise ValueError('age_tmap requires a paired MGB ecg_5000_std or ecg_4096_std input.')
+        sample_id = _hd5_filename_to_mrn_int(hd5.filename)
+        if sample_id not in birth_dates:
+            raise ValueError(f'No DOB in --app_csv for sample_id {sample_id}.')
+        recorded = datetime.datetime.fromisoformat(dependents[_ECG_DATETIME_KEY])
+        return np.array([(recorded - birth_dates[sample_id]).days], dtype=np.float32)
+
+    tm = copy.copy(age_tmap)
+    tm.tensor_from_file = age_from_file
+    return tm
 
 
 def voltage_stat(tm, hd5, dependents={}):

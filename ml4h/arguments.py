@@ -30,6 +30,7 @@ from ml4h.defines import (
     DEFAULT_ATTENTION_RESOLUTIONS, DEFAULT_DIFFUSION_MAX_SIGNAL_RATE, DEFAULT_DIFFUSION_MIN_SIGNAL_RATE,
     IMPUTATION_RANDOM, IMPUTATION_MEAN,
 )
+from ml4h.tensormap.mgb import ecg as mgb_ecg
 from ml4h.tensormap.mgb.dynamic import make_mgb_dynamic_tensor_maps
 from ml4h.tensormap.tensor_map_maker import generate_categorical_tensor_map_from_file, \
     generate_latent_tensor_map_from_file
@@ -71,7 +72,7 @@ def parse_args():
     parser.add_argument('--dicoms', default='./dicoms/', help='Path to folder of dicoms.')
     parser.add_argument('--sample_csv', default=None, help='Path to CSV with Sample IDs to restrict tensor paths')
     parser.add_argument('--tsv_style', default='standard', choices=['standard', 'genetics'], help='Format choice for the TSV file produced in output by infer and explore modes.')
-    parser.add_argument('--app_csv', help='Path to file used by the recipe')
+    parser.add_argument('--app_csv', help='Path to file used by the recipe. MGB age_tmap expects a TSV with sample_id and DOB.')
     parser.add_argument('--tensors', help='Path to folder containing tensors, or where tensors will be written.')
     parser.add_argument('--output_folder', default='./recipes_output/', help='Path to output folder for recipes.py runs.')
     parser.add_argument('--model_file', help='Path to a saved model architecture and weights (hd5).')
@@ -565,10 +566,12 @@ def parse_args():
     return args
 
 
-def tensormap_lookup(module_string: str, prefix: str = "ml4h.tensormap"):
-    tm = make_mgb_dynamic_tensor_maps(module_string)
-    if isinstance(tm, TensorMap) == True:
-        return tm
+def tensormap_lookup(module_string: str, prefix: str = "ml4h.tensormap", app_csv: Optional[str] = None):
+    # An explicit ECG module prefix selects its random ECG map over the dynamic namesake.
+    if prefix != mgb_ecg.__name__ or not hasattr(mgb_ecg, module_string):
+        tm = make_mgb_dynamic_tensor_maps(module_string)
+        if isinstance(tm, TensorMap):
+            return tm
 
     tm = make_test_tensor_maps(module_string)
     if isinstance(tm, TensorMap) == True:
@@ -603,6 +606,8 @@ def tensormap_lookup(module_string: str, prefix: str = "ml4h.tensormap"):
     if isinstance(tm, TensorMap) == False:
         raise TypeError(f"Target value is not a TensorMap object. Returned: {type(tm)}")
 
+    if tm is mgb_ecg.age_tmap:
+        return mgb_ecg.age_map_from_tsv(app_csv)
     return tm
 
 
@@ -713,7 +718,7 @@ def _process_args(args):
                 generate_latent_tensor_map_from_file(lof, args.output_tensors.pop(0)),
             )
 
-    args.tensor_maps_out.extend([tensormap_lookup(ot, args.tensormap_prefix) for ot in args.output_tensors])
+    args.tensor_maps_out.extend([tensormap_lookup(ot, args.tensormap_prefix, args.app_csv) for ot in args.output_tensors])
     if args.mode == 'train_transformer_for_survival':
         if not args.survival_phecode or not args.transformer_input_file or not args.transformer_test_file:
             raise ValueError('train_transformer_for_survival requires --survival_phecode, '
