@@ -204,7 +204,8 @@ def main(
         clsc_len_dict = {}
         for c_lbl in cls_o_names:
             all_cls_vals = np.sort(df[c_lbl].drop_duplicates().tolist())
-            val2clsind_map_dict = {val: c_ind for val, c_ind in zip(all_cls_vals, range(len(all_cls_vals)))}
+            # .item() converts numpy scalars (np.bool_, np.int64) to native Python types so json.dump accepts them as keys
+            val2clsind_map_dict = {val.item(): c_ind for val, c_ind in zip(all_cls_vals, range(len(all_cls_vals)))}
             clsc_map_dicts[c_lbl] = val2clsind_map_dict
             clsc_len_dict[c_lbl] = len(df[c_lbl].drop_duplicates())
             if clsc_len_dict[c_lbl] < 2:
