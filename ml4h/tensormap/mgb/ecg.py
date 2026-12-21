@@ -10,6 +10,7 @@ import csv
 import h5py
 import numpy as np
 import pandas as pd
+from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from ml4h.metrics import weighted_crossentropy
 from ml4h.normalizer import Standardize, ZeroMeanStd1
@@ -20,6 +21,7 @@ YEAR_DAYS = 365.26
 INCIDENCE_CSV = '/media/erisone_snf13/lc_outcomes.csv'
 CARDIAC_SURGERY_OUTCOMES_CSV = '/data/sts-data/mgh-preop-ecg-outcome-labels.csv'
 PARTNERS_PREFIX = 'partners_ecg_rest'
+_ECG_DATETIME_KEY = 'partners_ecg_rest_datetime'
 
 
 def _hd5_filename_to_mrn_int(filename: str) -> int:
@@ -132,6 +134,115 @@ def make_voltage(exact_length = False):
                     logging.debug(f'Could not get voltage for lead {cm} with {voltage_length} samples in {hd5.filename}')
         return tensor
     return get_voltage_from_file
+
+
+def _random_ecg_from_file(tm: TensorMap, hd5: h5py.File, dependents=None) -> np.ndarray:
+    """Resample a single recording shared by all ECG inputs and the age target."""
+    recordings = hd5[tm.path_prefix]
+    # Both training loaders create a fresh dependents dictionary for each sample.
+    if dependents is None:
+        dependents = {}
+    if _ECG_DATETIME_KEY not in dependents:
+        dependents[_ECG_DATETIME_KEY] = str(np.random.choice(list(recordings)))
+    recording = recordings[dependents[_ECG_DATETIME_KEY]]
+    ecg = np.empty(tm.shape, dtype=np.float32)
+    for lead, channel in tm.channel_map.items():
+        dataset = recording[lead]
+        voltage = decompress_data(dataset[()], dtype=dataset.attrs['dtype'])
+        if len(voltage) != tm.shape[0]:
+            voltage = np.interp(
+                np.linspace(0, 1, tm.shape[0]),
+                np.linspace(0, 1, len(voltage)),
+                voltage,
+            )
+        ecg[:, channel] = voltage
+    return ecg
+
+
+def _standardized_ecg_from_file(tm, hd5, dependents=None):
+    ecg = _random_ecg_from_file(tm, hd5, dependents)
+    ecg -= ecg.mean()
+    ecg /= ecg.std() + 1e-6
+    return ecg
+
+
+def _clipped_millivolts(ecg: np.ndarray) -> np.ndarray:
+    """Convert microvolts to millivolts and clip to ±20 mV."""
+    ecg /= 1000
+    return np.clip(ecg, -20, 20, out=ecg)
+
+
+def _clipped_ecg_from_file(tm, hd5, dependents=None):
+    return _clipped_millivolts(_random_ecg_from_file(tm, hd5, dependents))
+
+
+# Ten-second MGB recordings have a sampling rate of 500 Hz after resampling to 5000.
+_ECG_BANDPASS_500_HZ = butter(4, (0.5, 40), btype='bandpass', fs=500, output='sos')
+# Precompute the step response here. Calling sosfiltfilt inside a TensorFlow
+# dataset worker would run a NumPy linear solve there for every recording.
+_ECG_BANDPASS_ZI = sosfilt_zi(_ECG_BANDPASS_500_HZ)[:, :, None]
+
+
+def _butterworth_ecg_from_file(tm, hd5, dependents=None):
+    """Apply zero-phase filtering along time with the odd padding used by sosfiltfilt."""
+    ecg = _random_ecg_from_file(tm, hd5, dependents)
+    pad = 3 * (2 * len(_ECG_BANDPASS_500_HZ) + 1)
+    padded = np.pad(ecg, ((pad, pad), (0, 0)), mode='reflect', reflect_type='odd')
+    forward, _ = sosfilt(_ECG_BANDPASS_500_HZ, padded, axis=0, zi=_ECG_BANDPASS_ZI * padded[0])
+    backward, _ = sosfilt(_ECG_BANDPASS_500_HZ, forward[::-1], axis=0, zi=_ECG_BANDPASS_ZI * forward[-1])
+    filtered = backward[::-1][pad:-pad]
+    return _clipped_millivolts(np.ascontiguousarray(filtered, dtype=np.float32))
+
+
+def _random_ecg_map(samples: int, suffix: str, tensor_from_file: Callable) -> TensorMap:
+    return TensorMap(
+        f'ecg_{samples}_{suffix}',
+        Interpretation.CONTINUOUS,
+        shape=(samples, len(ECG_REST_AMP_LEADS)),
+        channel_map=ECG_REST_AMP_LEADS,
+        path_prefix=PARTNERS_PREFIX,
+        tensor_from_file=tensor_from_file,
+        cacheable=False,
+        time_series_order=TimeSeriesOrder.RANDOM,
+    )
+
+
+ecg_5000_std = _random_ecg_map(5000, 'std', _standardized_ecg_from_file)
+ecg_4096_std = _random_ecg_map(4096, 'std', _standardized_ecg_from_file)
+ecg_5000_mv_clipped = _random_ecg_map(5000, 'mv_clipped', _clipped_ecg_from_file)
+ecg_5000_mv_butterworth = _random_ecg_map(5000, 'mv_butterworth', _butterworth_ecg_from_file)
+
+
+age_tmap = TensorMap(
+    'age',
+    Interpretation.CONTINUOUS,
+    channel_map={'age': 0},
+    normalization=Standardize(mean=18100, std=5872),
+    cacheable=False,
+)
+
+
+def age_map_from_tsv(app_csv: str) -> TensorMap:
+    """Bind the notebook's DOB lookup to this run without changing the module-level map."""
+    if not app_csv:
+        raise ValueError('age_tmap requires --app_csv with tab-separated sample_id and DOB columns.')
+    df = pd.read_csv(app_csv, sep='\t', usecols=['sample_id', 'DOB'], dtype={'sample_id': int})
+    birth_dates = pd.to_datetime(df.groupby('sample_id', sort=False)['DOB'].first()).dropna()
+    if birth_dates.empty:
+        raise ValueError('No dates of birth found in --app_csv.')
+
+    def age_from_file(tm, hd5, dependents=None):
+        if not dependents or _ECG_DATETIME_KEY not in dependents:
+            raise ValueError('age_tmap requires a paired MGB ECG input that samples a random recording.')
+        sample_id = _hd5_filename_to_mrn_int(hd5.filename)
+        if sample_id not in birth_dates:
+            raise ValueError(f'No DOB in --app_csv for sample_id {sample_id}.')
+        recorded = datetime.datetime.fromisoformat(dependents[_ECG_DATETIME_KEY])
+        return np.array([(recorded - birth_dates[sample_id]).days], dtype=np.float32)
+
+    tm = copy.copy(age_tmap)
+    tm.tensor_from_file = age_from_file
+    return tm
 
 
 def voltage_stat(tm, hd5, dependents={}):
