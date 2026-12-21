@@ -310,6 +310,7 @@ def parse_args():
         '--diffusion_loss', default='sigmoid',
         help='Diffusion loss: sigmoid (batch-weighted), sigmoid_per_image, '
              'sigmoid_per_image_matched (matches sigmoid in expectation), '
+             'sigmoid_per_image_intermediate (adds 0.5 to sigmoid weights and normalizes to mean one), '
              'mean_absolute_error, or mean_squared_error. Per-image losses require unconditional diffusion.',
     )
     parser.add_argument(
@@ -399,8 +400,10 @@ def parse_args():
         help='List of per-label weights for weighted categorical cross entropy. If provided, must map 1:1 to number of labels.',
     )
     parser.add_argument(
-        '--patience', default=8, type=int,
-        help='Early Stopping parameter: Maximum number of epochs to run without validation loss improvements.',
+        '--patience', type=int,
+        help='Epochs without validation improvement (default 8). In diffusion training, halve the '
+             'learning rate after this many epochs without lower val_i_loss. Omit or set to 0 '
+             'to disable diffusion learning rate decay.',
     )
     parser.add_argument(
         '--max_models', default=16, type=int,
@@ -637,6 +640,12 @@ def generate_model_id(model_name: str, tensor_maps_in: List[TensorMap], tensor_m
 
 
 def _process_args(args):
+    diffusion_training = args.mode in ('train_diffusion', 'train_diffusion_control', 'train_diffusion_supervise')
+    if args.patience is None:
+        args.patience = 0 if diffusion_training else 8
+    if diffusion_training and args.patience < 0:
+        raise ValueError('Diffusion --patience must be nonnegative. Use 0 to disable learning rate decay.')
+
     now_string = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M')
     args_file = os.path.join(args.output_folder, args.id, 'arguments_' + now_string + '.txt')
     command_line = f"\n./scripts/tf.sh {' '.join(sys.argv)}\n"
@@ -728,7 +737,8 @@ def _process_args(args):
 
     check_no_bottleneck(args.u_connect, args.tensor_maps_out)
 
-    if args.learning_rate_schedule is not None and args.patience < args.epochs:
+    reduce_on_plateau = not diffusion_training or args.patience > 0
+    if args.learning_rate_schedule is not None and reduce_on_plateau and args.patience < args.epochs:
         raise ValueError(f'learning_rate_schedule is not compatible with ReduceLROnPlateau. Set patience > epochs.')
 
     np.random.seed(args.random_seed)

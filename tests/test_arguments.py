@@ -109,10 +109,22 @@ def test_attention_resolutions(monkeypatch, tmp_path, flags, expected):
 
 
 @pytest.mark.parametrize(("flags", "expected"), [
-    ([], (0.02, 0.99995)),
+    ([], (0.001, 0.99995)),
     (["--diffusion_min_signal_rate", "0.05", "--diffusion_max_signal_rate", "0.95"], (0.05, 0.95)),
 ])
 def test_diffusion_signal_rate_arguments(monkeypatch, tmp_path, flags, expected):
     monkeypatch.setattr(sys, "argv", ["train", "--output_folder", str(tmp_path), *flags])
     args = parse_args()
     assert (args.diffusion_min_signal_rate, args.diffusion_max_signal_rate) == expected
+
+
+@pytest.mark.parametrize(("mode", "flags", "expected"), [
+    ("train", [], 8),
+    ("train_diffusion", [], 0),
+    ("train_diffusion", ["--patience", "12"], 12),
+    ("train_diffusion_control", ["--patience", "0"], 0),
+    ("train_diffusion_supervise", [], 0),
+])
+def test_diffusion_patience(monkeypatch, tmp_path, mode, flags, expected):
+    monkeypatch.setattr(sys, "argv", ["train", "--mode", mode, "--output_folder", str(tmp_path), *flags])
+    assert parse_args().patience == expected

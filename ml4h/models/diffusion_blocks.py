@@ -30,7 +30,9 @@ embedding_max_frequency = 1000.0
 
 # optimization
 ema = 0.999
-PER_IMAGE_SIGMOID_LOSSES = ('sigmoid_per_image', 'sigmoid_per_image_matched')
+PER_IMAGE_SIGMOID_LOSSES = (
+    'sigmoid_per_image', 'sigmoid_per_image_matched', 'sigmoid_per_image_intermediate',
+)
 
 # plotting - increased for higher quality
 plot_diffusion_steps = 100
@@ -701,7 +703,8 @@ class DiffusionModel(_DiffusionWithImageMetrics):
             block_depth: Number of residual blocks per level
             kernel_size: Convolution kernel size
             diffusion_loss: Loss type (mean_squared_error, mean_absolute_error,
-                            sigmoid, sigmoid_per_image, or sigmoid_per_image_matched)
+                            sigmoid, sigmoid_per_image, sigmoid_per_image_matched,
+                            or sigmoid_per_image_intermediate)
             sigmoid_beta: Beta parameter for sigmoid loss weighting
             inspect_model: Whether to compute expensive metrics during validation
             attention_resolutions: Sequence lengths or image heights for down/up block self-attention.
@@ -999,6 +1002,10 @@ class DiffusionModel(_DiffusionWithImageMetrics):
             # own weight plus the expected weights of the other batch members.
             other_examples = tf.cast(tf.shape(per_image_mse)[0] - 1, weights.dtype)
             weights = weights + other_examples * self.mean_sigmoid_weight
+        elif self.diffusion_loss == 'sigmoid_per_image_intermediate':
+            # Retain a contribution from clean examples while keeping mean weight one.
+            weights = 0.5 + weights
+            weights = weights / tf.stop_gradient(tf.reduce_mean(weights))
         return tf.reduce_mean(weights * per_image_mse)
 
     def train_step(self, images_original):

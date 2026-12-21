@@ -46,6 +46,38 @@ class LoggingModelCheckpoint(tf.keras.callbacks.ModelCheckpoint):
             )
 
 
+class _DiffusionReduceLROnPlateau(keras.callbacks.ReduceLROnPlateau):
+    def __init__(self, patience, baseline):
+        super().__init__(monitor='val_i_loss', mode='min', factor=0.5, patience=patience, min_delta=0.0, verbose=1)
+        self.baseline = baseline
+
+    def on_train_begin(self, logs=None):
+        # Keras resets the best value at the start of fit, including on resume.
+        super().on_train_begin(logs)
+        if self.baseline is not None:
+            self.best = self.baseline
+
+
+def _diffusion_callbacks(args, model, generate_valid, checkpoint_path, checkpoint_exists):
+    baseline = None
+    if checkpoint_exists:
+        metrics = model.evaluate(generate_valid, steps=args.validation_steps, return_dict=True, verbose=0)
+        baseline = float(metrics['i_loss'])
+        logging.info('Seeded best val_i_loss from the loaded checkpoint: %.6f', baseline)
+
+    callbacks = [LoggingModelCheckpoint(
+        filepath=checkpoint_path,
+        save_weights_only=False,
+        monitor='val_i_loss',
+        mode='min',
+        save_best_only=True,
+        initial_value_threshold=baseline,
+    )]
+    if args.patience > 0 and args.learning_rate_schedule is None:
+        callbacks.append(_DiffusionReduceLROnPlateau(args.patience, baseline))
+    return callbacks
+
+
 def train_diffusion_model(args):
     run_dir = os.path.join(args.output_folder, args.id)
     os.makedirs(run_dir, exist_ok=True)
@@ -88,15 +120,7 @@ def train_diffusion_model(args):
         _ = model((images, noise_rates))
         logging.info(f'No checkpoint at: {checkpoint_path}')
 
-    checkpoint_callback = LoggingModelCheckpoint(
-        filepath=checkpoint_path,
-        save_weights_only=False,
-        monitor="val_i_loss",
-        mode="min",
-        save_best_only=True,
-    )
-
-    callbacks = [checkpoint_callback]
+    callbacks = _diffusion_callbacks(args, model, generate_valid, checkpoint_path, checkpoint_exists)
 
     # calculate mean and variance of training dataset for normalization
     ##test_preds = model.network.predict(generate_train, steps=1)
@@ -122,20 +146,6 @@ def train_diffusion_model(args):
         else:
             plot_partial = partial(model.plot_images, reseed=args.random_seed, prefix=prefix_value)
         callbacks.append(keras.callbacks.LambdaCallback(on_epoch_end=plot_partial))
-
-    if checkpoint_exists:
-        baseline_metrics = model.evaluate(
-            generate_valid,
-            steps=args.validation_steps,
-            return_dict=True,
-            verbose=0,
-        )
-        baseline_val_loss = float(baseline_metrics['i_loss'])
-        checkpoint_callback.best = baseline_val_loss
-        logging.info(
-            'Seeded best val_i_loss from the loaded checkpoint: %.6f',
-            baseline_val_loss,
-        )
 
     history = model.fit(
         generate_train,
@@ -331,14 +341,7 @@ def train_diffusion_control_model(args, supervised=False):
         _ = model(((images, noise_rates), batch[1]))
         logging.info(f'No checkpoint at: {checkpoint_path}')
 
-    checkpoint_callback = LoggingModelCheckpoint(
-        filepath=checkpoint_path,
-        save_weights_only=False,
-        monitor="val_i_loss",
-        mode="min",
-        save_best_only=True,
-    )
-    callbacks = [checkpoint_callback]
+    callbacks = _diffusion_callbacks(args, model, generate_valid, checkpoint_path, checkpoint_exists)
 
     # calculate mean and variance of training dataset for normalization
     if args.inspect_model:
@@ -375,20 +378,6 @@ def train_diffusion_control_model(args, supervised=False):
         else:
             plot_partial = partial(model.plot_images, reseed=args.random_seed, prefix=prefix_value)
         callbacks.append(keras.callbacks.LambdaCallback(on_epoch_end=plot_partial))
-
-    if checkpoint_exists:
-        baseline_metrics = model.evaluate(
-            generate_valid,
-            steps=args.validation_steps,
-            return_dict=True,
-            verbose=0,
-        )
-        baseline_val_loss = float(baseline_metrics['i_loss'])
-        checkpoint_callback.best = baseline_val_loss
-        logging.info(
-            'Seeded best val_i_loss from the loaded checkpoint: %.6f',
-            baseline_val_loss,
-        )
 
     history = model.fit(
         generate_train,
