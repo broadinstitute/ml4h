@@ -1,7 +1,9 @@
-"""Benchmark the original and the fast DROID inference recipes on the same dataset.
+"""Benchmark DROID inference recipes on the same dataset.
 
-Each run executes one recipe's ``main`` in a fresh process (clean GPU and TensorFlow state)
-and reports:
+``--recipes`` names recipe modules in model_zoo/DROID that share the arguments of
+``echo_supervised_inference_recipe.main`` (default: just that recipe). To compare a change,
+copy the recipe, edit the copy, and pass both names. Each run executes one recipe's ``main``
+in a fresh process (clean GPU and TensorFlow state) and reports:
 
   loop clips/s   clips divided by the time from just before the first batch until every
                  output file is closed. Model build and weight loading are excluded;
@@ -9,7 +11,8 @@ and reports:
   total s        whole-process wall time, including imports and model build.
   GPU util       mean / median of nvidia-smi samples taken during the loop (if available).
 
-Afterwards the outputs of the pipelines are compared for equality.
+With two recipes, the second's speed is reported relative to the first and their outputs
+are compared for equality.
 
 Create the dataset first with make_synthetic_inference_data.py, then from model_zoo/DROID:
 
@@ -30,10 +33,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PIPELINES = {
-    'old': 'echo_supervised_inference_recipe',
-    'new': 'echo_supervised_inference_recipe_fast',
-}
+DEFAULT_RECIPE = 'echo_supervised_inference_recipe'
 DEFAULT_MOVINET_DIR = HERE.parent / 'DROID-MVP' / 'movinet_a2_base'
 
 
@@ -77,7 +77,7 @@ class _GpuSampler:
 def _child(args):
     """Run one recipe in this process and record when its inference loop starts and ends."""
     sys.path.insert(0, str(HERE))
-    recipe = importlib.import_module(PIPELINES[args.child])
+    recipe = importlib.import_module(args.child)
     marks = {}
     original_enter = recipe._ParquetBatchWriter.__enter__
 
@@ -215,7 +215,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--data_dir', required=True, help='Directory written by make_synthetic_inference_data.py.')
     parser.add_argument('--output', help='New directory for predictions, logs and results.json.')
-    parser.add_argument('--pipelines', nargs='+', choices=list(PIPELINES), default=['old', 'new'])
+    parser.add_argument('--recipes', nargs='+', default=[DEFAULT_RECIPE],
+                        help='Recipe module names to run, e.g. echo_supervised_inference_recipe my_copy.')
     parser.add_argument('--repeats', type=int, default=2, help='Runs per pipeline, interleaved.')
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--loader_workers', type=int, default=4)
@@ -225,7 +226,7 @@ def main():
     parser.add_argument('--no_warm_cache', action='store_true', help='Skip reading the LMDBs before the runs.')
     parser.add_argument('--tolerance', type=float, default=1e-4,
                         help='Largest allowed absolute difference between the pipelines\' numeric outputs.')
-    parser.add_argument('--child', choices=list(PIPELINES), help=argparse.SUPPRESS)
+    parser.add_argument('--child', help=argparse.SUPPRESS)
     parser.add_argument('--child_output', help=argparse.SUPPRESS)
     parser.add_argument('--child_result', help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -233,6 +234,8 @@ def main():
         return _child(args)
     if not args.output:
         parser.error('--output is required')
+    if len(set(args.recipes)) != len(args.recipes) or len(args.recipes) > 2:
+        parser.error('--recipes takes one recipe, or two different recipes to compare')
 
     os.makedirs(args.output, exist_ok=False)  # never mix results from different runs
     if not args.no_warm_cache:
@@ -243,14 +246,15 @@ def main():
         if not sampler.available:
             print('nvidia-smi not found; GPU utilisation will not be reported.')
         for repeat in range(args.repeats):
-            for name in args.pipelines:
+            for name in args.recipes:
                 results.append(_run(name, args, repeat, sampler))
 
     print('\n=== Summary (median over repeats) ===')
-    print(f"{'pipeline':<9}{'clips':>7}{'loop clips/s':>14}{'loop s':>9}{'total s':>9}{'GPU util %':>12}"
+    width = max(len('recipe'), *map(len, args.recipes)) + 2
+    print(f"{'recipe':<{width}}{'clips':>7}{'loop clips/s':>14}{'loop s':>9}{'total s':>9}{'GPU util %':>12}"
           f"{'output MiB':>12}{'row groups':>12}")
     summary = {}
-    for name in args.pipelines:
+    for name in args.recipes:
         runs = [r for r in results if r['pipeline'] == name]
         median = lambda key: statistics.median(r[key] for r in runs)
         util = [r['gpu_util_mean'] for r in runs if r['gpu_util_mean'] is not None]
@@ -264,18 +268,19 @@ def main():
         )
         s = summary[name]
         util_text = f"{s['gpu_util_mean']:.0f}" if s['gpu_util_mean'] is not None else 'n/a'
-        print(f"{name:<9}{s['clips']:>7}{s['loop_clips_per_second']:>14.1f}{s['loop_seconds']:>9.1f}"
+        print(f"{name:<{width}}{s['clips']:>7}{s['loop_clips_per_second']:>14.1f}{s['loop_seconds']:>9.1f}"
               f"{s['total_seconds']:>9.1f}{util_text:>12}{s['output_bytes'] / 2 ** 20:>12.2f}{s['row_groups']:>12}")
     if not results[0]['gpus_visible']:
         print('WARNING: TensorFlow saw no GPU; these are CPU timings.')
-    if {'old', 'new'} <= set(summary):
-        print(f"Speedup (loop clips/s, new / old): "
-              f"{summary['new']['loop_clips_per_second'] / summary['old']['loop_clips_per_second']:.2f}x")
+    if len(args.recipes) == 2:
+        base, other = args.recipes
+        print(f"Speedup (loop clips/s, {other} / {base}): "
+              f"{summary[other]['loop_clips_per_second'] / summary[base]['loop_clips_per_second']:.2f}x")
 
     comparison = None
-    if {'old', 'new'} <= set(args.pipelines):
+    if len(args.recipes) == 2:
         first = {r['pipeline']: r['output_dir'] for r in reversed(results)}
-        ok, report = _compare(first['old'], first['new'], args.tolerance)
+        ok, report = _compare(first[args.recipes[0]], first[args.recipes[1]], args.tolerance)
         comparison = dict(equal=ok, files=report)
         print(f"\n=== Output comparison (tolerance {args.tolerance:g}): {'PASS' if ok else 'FAIL'} ===")
         print('\n'.join(report))

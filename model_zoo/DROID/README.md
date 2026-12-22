@@ -94,7 +94,8 @@ The heads (regression, classification and survival) are rebuilt from the run dir
 `model_descriptions/droid_model.py`, the same builder the training recipe uses. Views, quality filters,
 `--n_input_frames` and `--skip_modulo` default to the checkpoint's training values. Clips load through the
 parallel loader and accept the training recipe's `--loader_workers`, `--video_decode_mode`,
-`--video_decode_threads` and `--prefetch_batches` options.
+`--video_decode_threads` and `--prefetch_batches` options. The model runs as one compiled graph, and
+predictions are written to Parquet in row groups of `--write_rows` rows (default 4096).
 
 `prediction_{split_idx}.pq` holds `prediction_i` regression columns, one class-label column per
 classification head (per-class probabilities are in `prediction_{split_idx}_one_hot_<label>.pq`), and

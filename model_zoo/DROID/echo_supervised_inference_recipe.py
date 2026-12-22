@@ -1,3 +1,10 @@
+"""DROID inference: stream predictions (and optionally embeddings) to Parquet, batch by batch.
+
+The model runs as one compiled ``tf.function`` graph. Calling it eagerly per batch made
+inference about 30x slower on a T4. Predictions are buffered and written in row groups of
+``--write_rows`` rows.
+"""
+
 import argparse
 import logging
 import os
@@ -23,12 +30,15 @@ SAVE_ONEHOT_DF_FOR_EACH_CLASS = True
 
 
 class _ParquetBatchWriter:
-    """Write batches to one Parquet file without retaining the full file in RAM."""
+    """Write batches to one Parquet file, buffering at most ``rows_per_group`` rows in RAM."""
 
-    def __init__(self, path):
+    def __init__(self, path, rows_per_group=4096):
         self.path = path
+        self.rows_per_group = rows_per_group
         self.local_path = None
         self.writer = None
+        self.pending = []
+        self.pending_rows = 0
 
     def __enter__(self):
         # pyarrow cannot write to tf.io.gfile.GFile (it lacks `closed`), so stage
@@ -37,14 +47,30 @@ class _ParquetBatchWriter:
         os.close(fd)
         return self
 
-    def write(self, df):
-        table = pa.Table.from_pandas(df, preserve_index=False)
+    def write(self, columns):
+        """Buffer one batch given as ``{column name: equal-length array or list}``."""
+        self.pending.append(columns)
+        self.pending_rows += len(columns['sample_id'])
+        if self.pending_rows >= self.rows_per_group:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        columns = {
+            name: np.concatenate([np.asarray(batch[name]) for batch in self.pending])
+            for name in self.pending[0]
+        }
+        self.pending, self.pending_rows = [], 0
+        table = pa.Table.from_pandas(pd.DataFrame(columns), preserve_index=False)
         if self.writer is None:
             self.writer = pq.ParquetWriter(self.local_path, table.schema)
         self.writer.write_table(table)
 
     def __exit__(self, exc_type, exc_value, traceback):
         try:
+            if exc_type is None:
+                self.flush()
             if self.writer is not None:
                 self.writer.close()
             if exc_type is None:
@@ -79,7 +105,10 @@ def main(
         video_decode_mode='auto',
         video_decode_threads=1,
         prefetch_batches=1,
+        write_rows=4096,
 ):
+    if write_rows < 1:
+        raise ValueError('write_rows must be positive')
     if not 0 <= split_idx < n_splits:
         raise ValueError(f'split_idx must be in [0, {n_splits})')
     if loader_workers < 1 or video_decode_threads < 0 or prefetch_batches < 0:
@@ -200,41 +229,49 @@ def main(
     def prediction_path(fname_suffix='', folder=output_folder):
         return os.path.join(folder, f'prediction_{split_idx}' + fname_suffix + '.pq')
 
-    def columns_df(pred, column_prefix='prediction', sample_ids=None):
+    def prefixed_columns(pred, column_prefix='prediction', sample_ids=None):
         columns = {'sample_id': sample_ids}
         columns.update({f'{column_prefix}_{i_p}': pred[:, i_p] for i_p in range(pred.shape[1])})
-        return pd.DataFrame(columns)
+        return columns
 
-    # Write each bounded batch as it is inferred, keeping only one batch of predictions in memory.
-    embedding_model = with_embeddings(model_plus_head, encoder) if extract_embeddings else None
+    inference_model = with_embeddings(model_plus_head, encoder) if extract_embeddings else model_plus_head
+
+    # One traced graph for every batch size (the final batch may be partial), instead of
+    # dispatching each layer's ops from Python on every batch.
+    @tf.function(input_signature=[tf.TensorSpec((None, n_input_frames, 224, 224, 3), tf.float32)])
+    def predict_batch(images):
+        outputs = inference_model(images, training=False)
+        return list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+
+    def writer(path):
+        return _ParquetBatchWriter(path, rows_per_group=write_rows)
+
+    # Predictions are buffered and written write_rows at a time.
     embedding_folder = make_output_folder('inference_embeddings') if extract_embeddings else None
     output_names = model_plus_head.output_names
     with ExitStack() as writers:
-        prediction_writer = writers.enter_context(_ParquetBatchWriter(prediction_path()))
+        prediction_writer = writers.enter_context(writer(prediction_path()))
         onehot_writers = {}
         for output_name in output_names:
             if output_name.startswith('cls_') and SAVE_ONEHOT_DF_FOR_EACH_CLASS:
                 cls_name = output_name[len('cls_'):]
                 onehot_writers[cls_name] = writers.enter_context(
-                    _ParquetBatchWriter(prediction_path('_one_hot_' + cls_name)))
+                    writer(prediction_path('_one_hot_' + cls_name)))
         embedding_writer = None
         if extract_embeddings:
             embedding_writer = writers.enter_context(
-                _ParquetBatchWriter(prediction_path(folder=embedding_folder)))
+                writer(prediction_path(folder=embedding_folder)))
 
         row_offset = 0
         for images in io_inference_ds:
-            batch_size_actual = int(tf.shape(images)[0].numpy())
+            batch_size_actual = int(images.shape[0])
             batch_ids = inference_ids_split[row_offset:row_offset + batch_size_actual]
             row_offset += batch_size_actual
 
-            batch_outputs = (embedding_model if extract_embeddings else model_plus_head)(images, training=False)
-            if not isinstance(batch_outputs, (list, tuple)):
-                batch_outputs = [batch_outputs]
-            batch_outputs = [np.asarray(output.numpy()) for output in batch_outputs]
+            batch_outputs = [output.numpy() for output in predict_batch(images)]
 
             if extract_embeddings:
-                embedding_writer.write(columns_df(batch_outputs[0], 'embedding', batch_ids))
+                embedding_writer.write(prefixed_columns(batch_outputs[0], 'embedding', batch_ids))
                 batch_outputs = batch_outputs[1:]
 
             columns = {'sample_id': batch_ids}
@@ -244,7 +281,7 @@ def main(
                 elif output_name.startswith('cls_'):
                     cls_name = output_name[len('cls_'):]
                     if cls_name in onehot_writers:
-                        onehot_writers[cls_name].write(columns_df(pred, 'prediction', batch_ids))
+                        onehot_writers[cls_name].write(prefixed_columns(pred, 'prediction', batch_ids))
                     cls_map_inv = {v: k for k, v in run.cls_category_map_dicts[cls_name].items()}
                     columns[cls_name] = [cls_map_inv[i] for i in pred.argmax(axis=1)]
                 elif output_name.startswith('survival_'):
@@ -252,7 +289,7 @@ def main(
                     columns[f'{output_name}_cumulative'] = np.prod(pred, axis=1)
                 else:
                     raise ValueError(f'Unexpected model output {output_name}')
-            prediction_writer.write(pd.DataFrame(columns))
+            prediction_writer.write(columns)
 
 
 if __name__ == "__main__":
@@ -295,6 +332,8 @@ if __name__ == "__main__":
     parser.add_argument('--extract_embeddings', action='store_true',
                         help='Also save encoder embeddings, computed in the same pass as the predictions.')
     parser.add_argument('--start_beat', type=int, default=0)
+    parser.add_argument('--write_rows', type=int, default=4096,
+                        help='Rows buffered per Parquet row group before writing.')
 
     args = parser.parse_args()
     root = logging.getLogger()
@@ -327,4 +366,5 @@ if __name__ == "__main__":
         video_decode_mode=args.video_decode_mode,
         video_decode_threads=args.video_decode_threads,
         prefetch_batches=args.prefetch_batches,
+        write_rows=args.write_rows,
     )
