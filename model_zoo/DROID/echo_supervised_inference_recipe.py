@@ -5,6 +5,11 @@ inference about 30x slower on a T4. Predictions are buffered and written in row 
 ``--write_rows`` rows.
 """
 
+if __name__ == '__main__':
+    # Before the other imports, so TensorFlow's import-time messages reach the log too.
+    import run_logging
+    run_logging.start()
+
 import argparse
 import logging
 import os
@@ -22,6 +27,7 @@ from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
 from data_descriptions.echo_dataset import make_inference_dataset
 from echo_defines import category_dictionaries
 from model_descriptions.droid_model import build_encoder, build_model, read_json, read_trained_run, with_embeddings
+import run_logging
 
 logging.basicConfig(level=logging.INFO)
 tf.get_logger().setLevel(logging.ERROR)
@@ -225,6 +231,7 @@ def main(
         return folder
 
     output_folder = make_output_folder('inference')
+    run_logging.set_destination(os.path.join(output_folder, f'inference_{split_idx}.log'))
 
     def prediction_path(fname_suffix='', folder=output_folder):
         return os.path.join(folder, f'prediction_{split_idx}' + fname_suffix + '.pq')

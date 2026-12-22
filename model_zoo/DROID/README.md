@@ -43,6 +43,15 @@ For parallel video loading, synthetic benchmarks, and V100 tuning, see
 [VIDEO_LOADING.md](VIDEO_LOADING.md). The training recipe defaults to four clip
 workers, selective MJPEG decoding, and one prefetched batch; the LMDB format is unchanged.
 
+Both recipes copy everything they print, including TensorFlow's and CUDA's own messages
+and any traceback, into a log file next to their outputs: `training.log` in the training
+run folder and `inference_<split_idx>.log` in the inference folder. Output still appears
+on the terminal. Output goes to a local file until the output folder exists, then the log
+moves there and stays current for the rest of the run: on a local or mounted path every line
+is appended as it is printed; on `gs://`, which cannot be appended to, the log is re-uploaded
+whenever it has grown, at most once a minute. Follow a running job with, for example,
+`gcloud storage cat gs://<output folder>/training.log | tail`. See `run_logging.py`.
+
 ### Preprocessing
 The following scripts are designed to handle echo movies that have been processed and stored in Lightning 
 Memory-Mapped Database (lmdb) files. We create one lmdb per echo study in which the keys are the filenames of the dicoms and

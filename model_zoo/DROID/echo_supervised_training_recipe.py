@@ -1,3 +1,8 @@
+if __name__ == '__main__':
+    # Before the other imports, so TensorFlow's import-time messages reach the log too.
+    import run_logging
+    run_logging.start()
+
 import argparse
 import datetime
 import io
@@ -20,6 +25,7 @@ from model_descriptions.droid_model import (
     run_dir_from_checkpoint, split_output_labels, validate_survival_tasks,
 )
 from model_descriptions.echo import train_model
+import run_logging
 
 logging.basicConfig(level=logging.INFO)
 tf.get_logger().setLevel(logging.ERROR)
@@ -532,6 +538,7 @@ def main(
     output_folder = f'{output_dir.rstrip("/")}/{run_name}'
 
     tf.io.gfile.makedirs(output_folder)
+    run_logging.set_destination(f'{output_folder}/training.log')
     with tf.io.gfile.GFile(f'{output_folder}/model_params.json', 'w') as json_file:
         json.dump(model_params, json_file)
     # Training-set mean/std of each scaled regression label; predictions are in these scaled units
