@@ -24,6 +24,25 @@ docker build \
   .
 ```
 
+## Python packages and CUDA libraries
+
+`requirements.lock.txt` pins every Python package to the versions of a known-working
+DROID image and is installed with `pip install --no-deps`, so rebuilds don't drift. It also
+adds `scikit-survival`, which the survival AUC metric needs; that requires
+`scikit-learn==1.7.2`, because releases supporting scikit-learn 1.8 need NumPy 2. Its
+`nvidia-*` wheels are the CUDA 12.5 / cuDNN 9.3 libraries TensorFlow 2.19 is built against.
+`torch==2.2.2` (from the ml4h base) pins older CUDA wheels, so `pip check` reports a conflict
+for torch; DROID does not use PyTorch.
+
+The ml4h base image's unpinned `apt-get install cudnn` now installs cuDNN 9 for CUDA 13,
+which makes every TensorFlow convolution abort ("Cannot load symbol cublasLtGetVersion").
+The Dockerfile removes those packages and puts the pip cuDNN and cuBLAS first on
+`LD_LIBRARY_PATH`. The build fails if a system cuDNN 9 remains or DROID's imports break.
+
+To update the pins, run `pip list --format=freeze` in a working container and replace the
+package lines in `requirements.lock.txt` (leave out `pip` and Ubuntu's apt-installed packages
+such as `python-apt`, `PyGObject` and `dbus-python`).
+
 ## Run
 
 The image contains the `ml4h` checkout at `/ml4h` and sets
