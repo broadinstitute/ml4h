@@ -7,15 +7,21 @@ absolute numbers will not.
 
 ## 0. Baseline on the GPU VM (do first; decides what matters)
 
-- [ ] Confirm past training/inference runs actually used the GPU. The V100 VM had no
+- [x] Confirm past training/inference runs actually used the GPU. The V100 VM had no
       NVIDIA driver installed, so they may have run on CPU. Check a past run's startup log
-      for the GPUs TensorFlow found.
+      for the GPUs TensorFlow found. Assumed yes: past runs weren't on the V100 VM and
+      trained at a reasonable rate.
 - [x] Run `benchmark_inference.py` on the T4 (old vs fast recipe): see step 1.
-- [ ] Fix CUDA libraries in the image. `droid-tf-2-19` has the system cuDNN 9.18.1 (from
+- [x] Fix CUDA libraries in the image. `droid-tf-2-19` has the system cuDNN 9.18.1 (from
       the unpinned `apt-get install cudnn` in `docker/vm_boot_images/config/ubuntu.sh`),
       which can't find a matching cuBLASLt, so every convolution crashes. Workaround on the
       VM: a derived image that adds `tensorflow[and-cuda]==2.19.0` and puts the pip cuDNN and
       cuBLAS folders on `LD_LIBRARY_PATH`. Permanent fix belongs in the repo Dockerfiles.
+      Fixed in `docker/droid/Dockerfile` (`ba6a9b6a`). Verified on the T4 with
+      `droid-tf-2-19:rebuilt`: `benchmark_inference.py` ran on the GPU without crashing,
+      512 synthetic clips, 9.8 clips/s, GPU util 45%. Not yet compared with the 18.0 clips/s
+      above, which used 1,600 clips: rerun with `--studies 200 --views 8` before replacing
+      `:latest` in Artifact Registry.
 - [ ] Run `benchmark_dataloader.py` in the container on the real LMDBs, workers 2/4/8,
       with a sample larger than host RAM (cold reads). Record clips/s.
 - [ ] During a real training run, watch `iostat -x 1` and `top`:
@@ -45,6 +51,22 @@ page cache): eager 0.6 clips/s with GPU util 3%; compiled 18.0 clips/s with GPU 
 - [x] Fold the changes into `echo_supervised_inference_recipe.py` and delete the `_fast` copy.
 - [ ] Optional: spread consecutive IDs across studies so loader workers don't queue
       on the same study's LMDB lock (inference IDs are sorted, so neighbours share a study).
+
+## 1b. Inference: XLA and float16 encoder
+
+GPU utilisation with the compiled model on the T4 is now 70–98%, so the forward pass is the
+main limit. Variants: `echo_supervised_inference_recipe_xla.py` (`jit_compile=True`) and
+`echo_supervised_inference_recipe_mixed_precision.py` (MoViNet encoder under `mixed_float16`,
+heads float32). Compare with `benchmark_inference_variants.py`. Whichever helps gets folded into
+`echo_supervised_inference_recipe.py` as the default (no flag), and the copies are deleted.
+
+- [x] Both variants written; outputs checked against the baseline on CPU (12 clips): XLA max diff
+      1.8e-06, float16 max diff 4e-04 on probabilities and 9e-04 on embeddings, no label changes.
+- [x] float16 needs MoViNet's `GlobalAveragePool3D` to sum in float32: its float16 sum over
+      frames × pixels overflows to inf and every output becomes NaN. Patched in the variant;
+      the patch has to come along if float16 is folded in.
+- [ ] Run `benchmark_inference_variants.py` on the T4 (1,600 clips) and record speedups here.
+- [ ] Fold the helpful ones into the recipe; if both help, check XLA + float16 together.
 
 ## 2. Dataloader: decode JPEGs in the tf.data graph, keep clips uint8 grayscale
 
