@@ -39,6 +39,19 @@ MVP_CLASSES = {
 VIEW, DOPPLER, QUALITY, CANONICAL = 9, 0, 0, 0
 
 
+CHECKPOINT_FILES = ('checkpoint', 'chkp.index', 'chkp.data-00000-of-00001')
+
+
+def check_checkpoint(checkpoint_dir):
+    """Fail before anything is written if the weights are absent or still git-lfs pointers."""
+    for name in CHECKPOINT_FILES:
+        if not (checkpoint_dir / name).is_file():
+            raise FileNotFoundError(f'{checkpoint_dir / name} is missing.')
+    if (checkpoint_dir / 'chkp.index').stat().st_size < 10000:
+        raise FileNotFoundError(
+            f'{checkpoint_dir} holds git-lfs pointers, not weights; run `git lfs pull` for model_zoo/DROID-MVP.')
+
+
 def _write_study(job):
     lmdb_root, study_idx, views, min_frames, max_frames, size, seed = job
     patient, study = 100000 + study_idx, 200000 + study_idx
@@ -66,13 +79,8 @@ def write_run_dir(run_dir, checkpoint_dir, n_input_frames, skip_modulo):
     """Lay the DROID-MVP checkpoint out as ``<run>/model/chkp`` with the files a training run records."""
     model_dir = run_dir / 'model'
     model_dir.mkdir(parents=True)
-    for name in ('checkpoint', 'chkp.index', 'chkp.data-00000-of-00001'):
-        source = checkpoint_dir / name
-        if not source.is_file() or source.stat().st_size < 60:
-            raise FileNotFoundError(f'{source} is missing; run `git lfs pull` for model_zoo/DROID-MVP.')
-        shutil.copyfile(source, model_dir / name)
-    if (checkpoint_dir / 'chkp.index').stat().st_size < 10000:
-        raise FileNotFoundError(f'{checkpoint_dir} holds git-lfs pointers; run `git lfs pull` first.')
+    for name in CHECKPOINT_FILES:
+        shutil.copyfile(checkpoint_dir / name, model_dir / name)
     labels = list(MVP_CLASSES)
     (run_dir / 'model_params.json').write_text(json.dumps({
         'output_labels': labels,
@@ -95,7 +103,11 @@ def write_run_dir(run_dir, checkpoint_dir, n_input_frames, skip_modulo):
 def generate(output, studies, views, min_frames, max_frames, size, seed, processes,
              checkpoint_dir, n_input_frames, skip_modulo):
     root = Path(output)
-    root.mkdir(parents=True, exist_ok=False)  # never overwrite an existing dataset
+    check_checkpoint(Path(checkpoint_dir))
+    if root.exists():
+        raise FileExistsError(
+            f'{root} already exists (possibly left by a failed run); remove it or choose another --output.')
+    root.mkdir(parents=True)
     lmdb_root = root / 'lmdb'
     lmdb_root.mkdir()
     write_run_dir(root / 'run', Path(checkpoint_dir), n_input_frames, skip_modulo)
