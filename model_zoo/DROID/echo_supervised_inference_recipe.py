@@ -205,12 +205,22 @@ def main(
     )
 
     inference_ids_split = [str(i) for i in np.array_split(inference_ids, n_splits)[split_idx]]
+    # A sample whose video cannot be read (missing LMDB or key, corrupt video) is logged, listed
+    # in skipped_{split_idx}.csv and left out of the predictions instead of stopping the run.
+    skipped_samples = []
+
+    def skip_sample(sample_id, error):
+        reason = f'{type(error).__name__}: {error}'
+        logging.warning('Skipping %s: %s', sample_id, reason)
+        skipped_samples.append({'sample_id': sample_id, 'error': reason})
+
     io_inference_ds = make_inference_dataset(
         INPUT_DD,
         inference_ids_split,
         batch_size,
         (n_input_frames, 224, 224, 3),
         workers=loader_workers,
+        on_error=skip_sample,
     ).prefetch(prefetch_batches)
     logging.info('Video loader: workers=%d, decode=%s, decode_threads=%d, prefetch_batches=%d',
                  loader_workers, video_decode_mode, video_decode_threads, prefetch_batches)
@@ -256,7 +266,20 @@ def main(
     # Predictions are buffered and written write_rows at a time.
     embedding_folder = make_output_folder('inference_embeddings') if extract_embeddings else None
     output_names = model_plus_head.output_names
+
+    def report_skipped():
+        skipped_path = os.path.join(output_folder, f'skipped_{split_idx}.csv')
+        with tf.io.gfile.GFile(skipped_path, 'w') as csv_file:
+            pd.DataFrame(skipped_samples, columns=['sample_id', 'error']).to_csv(csv_file, index=False)
+        if skipped_samples:
+            logging.warning('Skipped %d of %d samples whose video could not be read; see %s',
+                            len(skipped_samples), len(inference_ids_split), skipped_path)
+        else:
+            logging.info('All %d samples were read', len(inference_ids_split))
+
     with ExitStack() as writers:
+        # Registered first, so it runs after the writers close, even if they or the loop fail.
+        writers.callback(report_skipped)
         prediction_writer = writers.enter_context(writer(prediction_path()))
         onehot_writers = {}
         for output_name in output_names:
@@ -269,11 +292,8 @@ def main(
             embedding_writer = writers.enter_context(
                 writer(prediction_path(folder=embedding_folder)))
 
-        row_offset = 0
-        for images in io_inference_ds:
-            batch_size_actual = int(images.shape[0])
-            batch_ids = inference_ids_split[row_offset:row_offset + batch_size_actual]
-            row_offset += batch_size_actual
+        for batch_ids, images in io_inference_ds:
+            batch_ids = [sample_id.decode('utf-8') for sample_id in batch_ids.numpy()]
 
             batch_outputs = [output.numpy() for output in predict_batch(images)]
 

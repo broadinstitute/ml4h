@@ -53,24 +53,41 @@ def make_dataset(input_dd, output_dd, sample_ids, batch_size, output_signature,
     return _with_bounded_threads(dataset, workers)
 
 
-def make_inference_dataset(input_dd, sample_ids, batch_size, clip_shape, workers=4):
-    """Load unlabeled clips in parallel, in ``sample_ids`` order, keeping the final partial batch."""
+def make_inference_dataset(input_dd, sample_ids, batch_size, clip_shape, workers=4, on_error=None):
+    """Load unlabeled clips in parallel, in ``sample_ids`` order, keeping the final partial batch.
+
+    Yields ``(sample_ids, videos)`` batches, ``sample_ids`` as bytes. Without ``on_error``, a clip
+    that fails to load (missing LMDB, missing video key, undecodable video) stops iteration.
+    With it, ``on_error(sample_id, exception)`` is called (from a loader thread) and the sample
+    is dropped, so later batches hold only the clips that loaded.
+    """
     if workers < 1 or batch_size < 1:
         raise ValueError('workers and batch_size must be positive')
+    placeholder = np.zeros(clip_shape, np.float32)
 
     @tf.autograph.experimental.do_not_convert
     def load_clip(sample_id):
-        with tf.device('/CPU:0'):
-            return input_dd.get_raw_data(sample_id.numpy())
+        sample_id = sample_id.numpy()
+        try:
+            with tf.device('/CPU:0'):
+                return input_dd.get_raw_data(sample_id), True
+        except Exception as error:
+            if on_error is None:
+                raise
+            on_error(sample_id.decode('utf-8'), error)
+            return placeholder, False
 
     def load(sample_id):
-        video = tf.py_function(load_clip, [sample_id], Tout=tf.float32)
+        video, loaded = tf.py_function(load_clip, [sample_id], Tout=[tf.float32, tf.bool])
         video.set_shape(clip_shape)
-        return video
+        loaded.set_shape(())
+        return sample_id, video, loaded
 
     with tf.device('/CPU:0'):
         dataset = tf.data.Dataset.from_tensor_slices(list(sample_ids))
         dataset = dataset.map(load, num_parallel_calls=workers, deterministic=True)
+        dataset = dataset.filter(lambda sample_id, video, loaded: loaded)
+        dataset = dataset.map(lambda sample_id, video, loaded: (sample_id, video))
         dataset = dataset.batch(batch_size, drop_remainder=False)
     return _with_bounded_threads(dataset, workers)
 

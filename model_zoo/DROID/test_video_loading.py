@@ -195,9 +195,32 @@ def test_inference_dataset_keeps_order_and_partial_batch(data):
     loader = LmdbEchoStudyVideoDataDescription(str(root / 'lmdb'), 'test', nframes=8, skip_modulo=2)
     dataset = make_inference_dataset(loader, ids, 4, (8, 32, 32, 3), workers=4)
     batches = list(dataset.as_numpy_iterator())
-    assert [len(b) for b in batches] == [4, 4, 1]
-    for video, sample_id in zip(np.concatenate(batches), ids):
+    assert [len(videos) for _, videos in batches] == [4, 4, 1]
+    batch_ids = [s.decode() for sample_ids, _ in batches for s in sample_ids]
+    assert batch_ids == list(ids)
+    for video, sample_id in zip(np.concatenate([videos for _, videos in batches]), ids):
         np.testing.assert_array_equal(video, loader.get_raw_data(sample_id))
+
+
+def test_inference_dataset_skips_unreadable_samples(data):
+    root, ids = data
+    loader = LmdbEchoStudyVideoDataDescription(str(root / 'lmdb'), 'test', nframes=8, skip_modulo=2)
+    study = ids[0].split('_')[1]
+    missing_key = f'1_{study}_missing.avi'
+    missing_lmdb = '1_999999999_view.avi'
+    requested = [ids[0], missing_key, ids[1], missing_lmdb, *ids[2:]]
+    errors = {}
+    dataset = make_inference_dataset(loader, requested, 4, (8, 32, 32, 3), workers=4,
+                                     on_error=lambda sample_id, error: errors.update({sample_id: error}))
+    batches = list(dataset.as_numpy_iterator())
+    assert [s.decode() for sample_ids, _ in batches for s in sample_ids] == list(ids)
+    assert set(errors) == {missing_key, missing_lmdb}
+    assert isinstance(errors[missing_key], KeyError)
+    for video, sample_id in zip(np.concatenate([videos for _, videos in batches]), ids):
+        np.testing.assert_array_equal(video, loader.get_raw_data(sample_id))
+
+    with pytest.raises(tf.errors.OpError):
+        list(make_inference_dataset(loader, requested, 4, (8, 32, 32, 3)).as_numpy_iterator())
 
 
 def test_shuffle_repeat_and_cpu_augmentation(data):
