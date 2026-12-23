@@ -171,6 +171,51 @@ def build_encoder(n_input_frames, batch_size, movinet_chkp_dir, freeze_backbone=
     return tf.keras.Model(inputs=[backbone.input], outputs=[flatten])
 
 
+def use_float32_movinet_pooling():
+    """Make MoViNet's squeeze-excitation pool sum in float32, so the encoder can run in float16.
+
+    ``GlobalAveragePool3D`` (non-causal) sums activations over every frame and pixel before
+    dividing. In the first blocks that is about 200,000 values, past float16's maximum of
+    65,504, so under ``mixed_float16`` the sum overflows to inf and every output becomes NaN.
+    This patches the layer class, for the whole process, to cast its input to float32 and its
+    mean back. Call it before building the encoder. Calling it again does nothing.
+    """
+    from official.vision.modeling.layers import nn_layers
+    pool = nn_layers.GlobalAveragePool3D
+    if getattr(pool.call, '_droid_float32', False):
+        return
+    original_call = pool.call
+
+    def to(dtype, value):
+        return tf.cast(value, dtype) if isinstance(value, tf.Tensor) and value.dtype.is_floating else value
+
+    def call(self, inputs, states=None, output_states=False):
+        dtype = inputs.dtype
+        states = {k: to(tf.float32, v) for k, v in states.items()} if states is not None else None
+        result = original_call(self, tf.cast(inputs, tf.float32), states, output_states)
+        if output_states:
+            x, new_states = result
+            return to(dtype, x), {k: to(dtype, v) for k, v in new_states.items()}
+        return to(dtype, result)
+
+    call._droid_float32 = True
+    pool.call = call
+
+
+def build_float16_encoder(*args, **kwargs):
+    """``build_encoder`` with the MoViNet layers computing in float16 (``mixed_float16``).
+
+    Weights stay float32, so float32 checkpoints load unchanged. Layers take the dtype policy
+    in force when they are created, so heads built afterwards stay float32.
+    """
+    use_float32_movinet_pooling()
+    tf.keras.mixed_precision.set_global_policy('mixed_float16')
+    try:
+        return build_encoder(*args, **kwargs)
+    finally:
+        tf.keras.mixed_precision.set_global_policy('float32')
+
+
 def build_model(encoder, spec, n_input_frames, trainable=True):
     return create_regressor_classifier(
         encoder, trainable=trainable, input_shape=(n_input_frames, 224, 224, 3), **spec)

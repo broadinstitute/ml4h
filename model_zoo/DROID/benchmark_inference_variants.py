@@ -9,8 +9,10 @@ Runs, on the same synthetic dataset:
 
 Each run is a fresh process (see ``benchmark_inference.py``, whose runner this reuses), and the
 repeats are interleaved so drift such as GPU clocks or page cache affects every variant alike.
-For each variant it reports loop clips/s, the speedup over the baseline, GPU utilisation, and
-how far its outputs are from the baseline's.
+For each variant it reports loop clips/s, the speedup over the baseline, GPU utilisation and
+memory (see ``benchmark_inference.py``: GPU util %, memory-bandwidth %, peak device memory
+used, and the peak TensorFlow's allocator had in use), and how far its outputs are from the
+baseline's.
 
 Output check: for every Parquet file the variant must hold the same rows in the same order,
 assign the same class labels, and its numeric columns must satisfy
@@ -117,13 +119,12 @@ def main():
     summary = {}
     for name in names:
         runs = [r for r in results if r['variant'] == name]
-        util = [r['gpu_util_mean'] for r in runs if r['gpu_util_mean'] is not None]
         summary[name] = dict(
             recipe=VARIANTS[name], clips=runs[0]['clips'],
             loop_clips_per_second=statistics.median(r['loop_clips_per_second'] for r in runs),
             loop_seconds=statistics.median(r['loop_seconds'] for r in runs),
             total_seconds=statistics.median(r['total_seconds'] for r in runs),
-            gpu_util_mean=statistics.median(util) if util else None,
+            **bench.median_gpu(runs),
         )
     base_speed = summary[BASELINE]['loop_clips_per_second']
     first_output = {r['variant']: r['output_dir'] for r in reversed(results)}
@@ -136,11 +137,10 @@ def main():
         all_ok &= ok
 
     print(f'\n=== Summary: {summary[BASELINE]["clips"]} clips, median over {args.repeats} repeat(s) ===')
-    print(f"{'variant':<21}{'clips/s':>9}{'speedup':>9}{'loop s':>9}{'total s':>9}{'GPU util %':>12}"
+    print(f"{'variant':<21}{'clips/s':>9}{'speedup':>9}{'loop s':>9}{'total s':>9}{bench.GPU_HEADER}"
           f"{'max diff':>10}{'outputs':>9}")
     for name in names:
         s = summary[name]
-        util = f"{s['gpu_util_mean']:.0f}" if s['gpu_util_mean'] is not None else 'n/a'
         if name == BASELINE:
             speedup, diff, match = '1.00x', '-', '-'
         else:
@@ -148,7 +148,7 @@ def main():
             diff = f"{s['max_scaled_diff']:.1e}" if s['max_scaled_diff'] is not None else 'n/a'
             match = 'PASS' if s['outputs_match'] else 'FAIL'
         print(f"{name:<21}{s['loop_clips_per_second']:>9.1f}{speedup:>9}{s['loop_seconds']:>9.1f}"
-              f"{s['total_seconds']:>9.1f}{util:>12}{diff:>10}{match:>9}")
+              f"{s['total_seconds']:>9.1f}{bench.gpu_columns(s)}{diff:>10}{match:>9}")
     if not results[0]['gpus_visible']:
         print('WARNING: TensorFlow saw no GPU; these are CPU timings.')
     for name in args.variants:

@@ -19,7 +19,7 @@ written. Outputs differ from the float32 recipe by float16 rounding, not bit for
 MoViNet's squeeze-excitation pool (``GlobalAveragePool3D``, non-causal) sums activations over
 all frames and pixels before dividing. In the first blocks that is about 200,000 values, far
 past float16's maximum of 65,504, so it overflows to inf and the outputs become NaN.
-``_float32_global_average_pool`` makes that one reduction run in float32.
+``droid_model.use_float32_movinet_pooling`` makes that one reduction run in float32.
 """
 
 if __name__ == '__main__':
@@ -43,7 +43,7 @@ import tensorflow as tf
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
 from data_descriptions.echo_dataset import make_inference_dataset
 from echo_defines import category_dictionaries
-from model_descriptions.droid_model import build_encoder, build_model, read_json, read_trained_run, with_embeddings
+from model_descriptions.droid_model import build_float16_encoder, build_model, read_json, read_trained_run, with_embeddings
 import run_logging
 
 logging.basicConfig(level=logging.INFO)
@@ -51,29 +51,6 @@ tf.get_logger().setLevel(logging.ERROR)
 
 SAVE_ONEHOT_DF_FOR_EACH_CLASS = True
 
-
-def _float32_global_average_pool():
-    """Make MoViNet's GlobalAveragePool3D sum in float32; its float16 sum overflows (see module docstring)."""
-    from official.vision.modeling.layers import nn_layers
-    pool = nn_layers.GlobalAveragePool3D
-    if getattr(pool.call, '_droid_float32', False):
-        return
-    original_call = pool.call
-
-    def to(dtype, value):
-        return tf.cast(value, dtype) if isinstance(value, tf.Tensor) and value.dtype.is_floating else value
-
-    def call(self, inputs, states=None, output_states=False):
-        dtype = inputs.dtype
-        states = {k: to(tf.float32, v) for k, v in states.items()} if states is not None else None
-        result = original_call(self, tf.cast(inputs, tf.float32), states, output_states)
-        if output_states:
-            x, new_states = result
-            return to(dtype, x), {k: to(dtype, v) for k, v in new_states.items()}
-        return to(dtype, result)
-
-    call._droid_float32 = True
-    pool.call = call
 
 
 class _ParquetBatchWriter:
@@ -268,12 +245,7 @@ def main(
 
     # Layers take their dtype policy when they are created: the encoder computes in float16,
     # the heads (created after the policy is reset) in float32.
-    _float32_global_average_pool()
-    tf.keras.mixed_precision.set_global_policy('mixed_float16')
-    try:
-        encoder = build_encoder(n_input_frames, batch_size, movinet_chkp_dir)
-    finally:
-        tf.keras.mixed_precision.set_global_policy('float32')
+    encoder = build_float16_encoder(n_input_frames, batch_size, movinet_chkp_dir)
     model_plus_head = build_model(encoder, run.head_spec, n_input_frames, trainable=False)
     model_plus_head.load_weights(pretrained_chkp_dir)
 
