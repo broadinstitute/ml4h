@@ -5,6 +5,7 @@ Runs, on the same synthetic dataset:
   baseline          echo_supervised_inference_recipe                  (compiled tf.function)
   xla               echo_supervised_inference_recipe_xla              (+ XLA jit_compile)
   mixed_precision   echo_supervised_inference_recipe_mixed_precision  (+ float16 encoder)
+  xla_mixed_precision echo_supervised_inference_recipe_xla_mixed_precision (+ both)
 
 Each run is a fresh process (see ``benchmark_inference.py``, whose runner this reuses), and the
 repeats are interleaved so drift such as GPU clocks or page cache affects every variant alike.
@@ -36,6 +37,7 @@ VARIANTS = {
     BASELINE: 'echo_supervised_inference_recipe',
     'xla': 'echo_supervised_inference_recipe_xla',
     'mixed_precision': 'echo_supervised_inference_recipe_mixed_precision',
+    'xla_mixed_precision': 'echo_supervised_inference_recipe_xla_mixed_precision',
 }
 
 
@@ -87,11 +89,14 @@ def main():
     parser.add_argument('--no_embeddings', action='store_true', help='Do not also write encoder embeddings.')
     parser.add_argument('--no_warm_cache', action='store_true', help='Skip reading the LMDBs before the runs.')
     parser.add_argument('--xla_tolerance', type=float, default=1e-3)
-    parser.add_argument('--mixed_precision_tolerance', type=float, default=2e-2)
+    parser.add_argument('--mixed_precision_tolerance', type=float, default=2e-2,
+                        help='Also used for xla_mixed_precision.')
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error('--repeats must be positive')
-    tolerances = {'xla': args.xla_tolerance, 'mixed_precision': args.mixed_precision_tolerance}
+    # XLA's reordering is far smaller than float16 rounding, so the combination uses the float16 tolerance.
+    tolerances = {'xla': args.xla_tolerance, 'mixed_precision': args.mixed_precision_tolerance,
+                  'xla_mixed_precision': args.mixed_precision_tolerance}
     names = [BASELINE] + args.variants
 
     os.makedirs(args.output, exist_ok=False)  # never mix results from different runs
@@ -131,7 +136,7 @@ def main():
         all_ok &= ok
 
     print(f'\n=== Summary: {summary[BASELINE]["clips"]} clips, median over {args.repeats} repeat(s) ===')
-    print(f"{'variant':<18}{'clips/s':>9}{'speedup':>9}{'loop s':>9}{'total s':>9}{'GPU util %':>12}"
+    print(f"{'variant':<21}{'clips/s':>9}{'speedup':>9}{'loop s':>9}{'total s':>9}{'GPU util %':>12}"
           f"{'max diff':>10}{'outputs':>9}")
     for name in names:
         s = summary[name]
@@ -142,7 +147,7 @@ def main():
             speedup = f"{s['speedup']:.2f}x"
             diff = f"{s['max_scaled_diff']:.1e}" if s['max_scaled_diff'] is not None else 'n/a'
             match = 'PASS' if s['outputs_match'] else 'FAIL'
-        print(f"{name:<18}{s['loop_clips_per_second']:>9.1f}{speedup:>9}{s['loop_seconds']:>9.1f}"
+        print(f"{name:<21}{s['loop_clips_per_second']:>9.1f}{speedup:>9}{s['loop_seconds']:>9.1f}"
               f"{s['total_seconds']:>9.1f}{util:>12}{diff:>10}{match:>9}")
     if not results[0]['gpus_visible']:
         print('WARNING: TensorFlow saw no GPU; these are CPU timings.')

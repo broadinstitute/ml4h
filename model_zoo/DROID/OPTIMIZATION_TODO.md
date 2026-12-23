@@ -66,7 +66,10 @@ heads float32). Compare with `benchmark_inference_variants.py`. Whichever helps 
       frames × pixels overflows to inf and every output becomes NaN. Patched in the variant;
       the patch has to come along if float16 is folded in.
 - [ ] Run `benchmark_inference_variants.py` on the T4 (1,600 clips) and record speedups here.
-- [ ] Fold the helpful ones into the recipe; if both help, check XLA + float16 together.
+- [x] Combined variant `echo_supervised_inference_recipe_xla_mixed_precision.py` (XLA + float16),
+      included in `benchmark_inference_variants.py`. The CPU check of float16 above already ran
+      it compiled with XLA, so the combination's outputs were the ones checked.
+- [ ] Fold the helpful ones into the recipe.
 
 ## 2. Dataloader: decode JPEGs in the tf.data graph, keep clips uint8 grayscale
 
