@@ -139,7 +139,7 @@ GIL and producing another float32 copy.
       XLA + float16 all train, last-epoch losses 1.54 / 1.52 / 1.54. float16 without XLA has no
       CPU kernel, so it is first tested on the T4.
 - [ ] Run `benchmark_training_variants.py` on the T4 and record speedups and memory here.
-      If float16 fits a larger batch, try `--batch_size 32`.
+      Default batch is 4; if float16 leaves memory to spare, try larger `--batch_size`.
 - [ ] `--fine_tune` (frozen backbone): option to compute embeddings once and train
       heads on the cache (trade-off: no random start frames or augmentation).
 - [ ] `SurvivalMetricsCallback` repeats the whole validation set every 5 epochs, and

@@ -18,7 +18,7 @@ Reported per variant (median over repeats):
                  its first and last batches. Graph compilation (epoch 1), validation and
                  checkpointing are outside it, and so is TensorBoard's profiler (training batches
                  20-30 counted across epochs) when an epoch has at least 31 batches: 1,600
-                 synthetic clips at batch 16 give 90.
+                 synthetic clips at the default batch of 4 give 360.
   step ms        median time between consecutive training batches in that epoch.
   epoch 1 s      first epoch wall time including compilation, validation and checkpoint.
   GPU util %     mean nvidia-smi utilization.gpu during the measured epoch's batches.
@@ -209,7 +209,7 @@ def main():
                         choices=[v for v in VARIANTS if v != BASELINE], help='Variants to compare with the baseline.')
     parser.add_argument('--repeats', type=int, default=1, help='Runs per variant, interleaved.')
     parser.add_argument('--epochs', type=int, default=2, help='At least 2: the last epoch is the one measured.')
-    parser.add_argument('--batch_size', type=int, default=16)
+    parser.add_argument('--batch_size', type=int, default=4)
     parser.add_argument('--n_input_frames', type=int, default=32, help='Training recipe default.')
     parser.add_argument('--skip_modulo', type=int, default=2, help='Training recipe default.')
     parser.add_argument('--loader_workers', type=int, default=4)
