@@ -66,11 +66,30 @@ both were folded in (they are in git history, commits `c1733be6`–`a4633167`).
 - [x] Folded into the recipe. On CPU (48 synthetic clips) its outputs differ from the previous
       float32 recipe by at most 8e-04 (probabilities) and 7.7e-04 (embeddings), with no NaNs and
       no class label changes.
-- [ ] Record the T4 speedup of the updated recipe (clips/s and GPU util) here.
+- [x] T4 results (`benchmark_inference_variants.py`, 1,600 synthetic clips, batch 16,
+      4 loader workers, median of 2 repeats; run before the memory columns were added):
+
+      | variant          | clips/s | speedup | GPU util % | max diff vs baseline |
+      |------------------|--------:|--------:|-----------:|---------------------:|
+      | baseline         |    17.1 |   1.00x |         63 |                    – |
+      | XLA              |    21.4 |   1.25x |         41 |              2.4e-06 |
+      | float16          |    16.1 |   0.94x |         56 |              1.8e-03 |
+      | XLA + float16    |    20.8 |   1.21x |         39 |              1.7e-03 |
+
+      XLA gives the speedup. float16 adds no speed at batch 16 (within noise with XLA), because
+      with XLA the GPU is busy only ~40% of the time: the loader is the limit (step 2). float16
+      is kept anyway: it should cut activation memory, which allows larger batches, and batch
+      size was not tuned here.
+- [ ] Measure inference GPU memory (TF peak) at batch 16 with and without float16, then try
+      larger `--batch_size` (32, 64) with XLA + float16 once the loader keeps up (step 2).
+      The benchmark that reports memory was removed; restore it with
+      `git checkout 5dbeba3c^ -- model_zoo/DROID/benchmark_inference.py model_zoo/DROID/benchmark_inference_variants.py model_zoo/DROID/echo_supervised_inference_recipe_xla.py`
+      (or watch `nvidia-smi` during a normal run with `TF_FORCE_GPU_ALLOW_GROWTH=true`).
 
 ## 2. Dataloader: decode JPEGs in the tf.data graph, keep clips uint8 grayscale
 
-GPU utilisation is 69% with the compiled model, so the loader is now the next limit.
+GPU utilisation is 69% with the compiled model, and about 40% once XLA is on (step 1b), so
+the loader is now the main limit for inference.
 
 Why: PyAV decode runs under the GIL and stops scaling at about 4 threads (231 clips/s,
 then 89 at 8 threads). Graph `tf.io.decode_jpeg(channels=1)` scaled to 1,230 clips/s at
