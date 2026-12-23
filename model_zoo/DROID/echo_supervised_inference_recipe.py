@@ -3,6 +3,15 @@
 The model runs as one compiled ``tf.function`` graph. Calling it eagerly per batch made
 inference about 30x slower on a T4. Predictions are buffered and written in row groups of
 ``--write_rows`` rows.
+
+The graph is compiled with XLA (``jit_compile=True``), which fuses MoViNet's convolution,
+batch-norm and activation ops into fewer GPU kernels; XLA compiles once per batch shape, so a
+final partial batch adds one more compilation. The MoViNet encoder computes in float16 (Keras
+``mixed_float16``; ``droid_model.build_float16_encoder``), which uses the GPU's tensor cores
+and halves activation memory traffic. Weights stay float32, so float32 checkpoints load
+unchanged; the heads (dense layers, softmax, sigmoid) run in float32 and the embedding is cast
+back to float32. Predictions therefore differ from float32 inference by float16 rounding: on
+synthetic clips by at most about 1e-3, with no class label changed.
 """
 
 if __name__ == '__main__':
@@ -26,7 +35,7 @@ import tensorflow as tf
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
 from data_descriptions.echo_dataset import make_inference_dataset
 from echo_defines import category_dictionaries
-from model_descriptions.droid_model import build_encoder, build_model, read_json, read_trained_run, with_embeddings
+from model_descriptions.droid_model import build_float16_encoder, build_model, read_json, read_trained_run, with_embeddings
 import run_logging
 
 logging.basicConfig(level=logging.INFO)
@@ -225,7 +234,9 @@ def main(
     logging.info('Video loader: workers=%d, decode=%s, decode_threads=%d, prefetch_batches=%d',
                  loader_workers, video_decode_mode, video_decode_threads, prefetch_batches)
 
-    encoder = build_encoder(n_input_frames, batch_size, movinet_chkp_dir)
+    # Layers take their dtype policy when they are created: the encoder computes in float16,
+    # the heads (created after the policy is reset) in float32.
+    encoder = build_float16_encoder(n_input_frames, batch_size, movinet_chkp_dir)
     model_plus_head = build_model(encoder, run.head_spec, n_input_frames, trainable=False)
     model_plus_head.load_weights(pretrained_chkp_dir)
 
@@ -254,11 +265,14 @@ def main(
     inference_model = with_embeddings(model_plus_head, encoder) if extract_embeddings else model_plus_head
 
     # One traced graph for every batch size (the final batch may be partial), instead of
-    # dispatching each layer's ops from Python on every batch.
-    @tf.function(input_signature=[tf.TensorSpec((None, n_input_frames, 224, 224, 3), tf.float32)])
+    # dispatching each layer's ops from Python on every batch. XLA compiles it into fused kernels.
+    @tf.function(input_signature=[tf.TensorSpec((None, n_input_frames, 224, 224, 3), tf.float32)],
+                 jit_compile=True)
     def predict_batch(images):
         outputs = inference_model(images, training=False)
-        return list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+        outputs = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
+        # The embedding comes out of the float16 encoder.
+        return [tf.cast(output, tf.float32) for output in outputs]
 
     def writer(path):
         return _ParquetBatchWriter(path, rows_per_group=write_rows)

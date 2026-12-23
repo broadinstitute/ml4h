@@ -33,7 +33,7 @@ absolute numbers will not.
 
 ## 1. Inference: compiled model call + buffered Parquet writes
 
-Files: `echo_supervised_inference_recipe.py`, `benchmark_inference.py`,
+Files: `echo_supervised_inference_recipe.py`, `benchmark_inference.py` (since removed),
 `make_synthetic_inference_data.py`.
 
 Cause of the slowdown: commit `9029cba3` ("Stream DROID inference predictions") replaced
@@ -54,22 +54,19 @@ page cache): eager 0.6 clips/s with GPU util 3%; compiled 18.0 clips/s with GPU 
 
 ## 1b. Inference: XLA and float16 encoder
 
-GPU utilisation with the compiled model on the T4 is now 70–98%, so the forward pass is the
-main limit. Variants: `echo_supervised_inference_recipe_xla.py` (`jit_compile=True`) and
-`echo_supervised_inference_recipe_mixed_precision.py` (MoViNet encoder under `mixed_float16`,
-heads float32). Compare with `benchmark_inference_variants.py`. Whichever helps gets folded into
-`echo_supervised_inference_recipe.py` as the default (no flag), and the copies are deleted.
+GPU utilisation with the compiled model on the T4 was 70–98%, so the forward pass was the
+main limit. `echo_supervised_inference_recipe.py` now compiles the forward pass with XLA
+(`jit_compile=True`) and runs the MoViNet encoder in float16 (`mixed_float16`, heads float32),
+always on. The comparison variants and `benchmark_inference_variants.py` were removed once
+both were folded in (they are in git history, commits `c1733be6`–`a4633167`).
 
-- [x] Both variants written; outputs checked against the baseline on CPU (12 clips): XLA max diff
-      1.8e-06, float16 max diff 4e-04 on probabilities and 9e-04 on embeddings, no label changes.
 - [x] float16 needs MoViNet's `GlobalAveragePool3D` to sum in float32: its float16 sum over
-      frames × pixels overflows to inf and every output becomes NaN. Patched in the variant;
-      the patch has to come along if float16 is folded in.
-- [ ] Run `benchmark_inference_variants.py` on the T4 (1,600 clips) and record speedups here.
-- [x] Combined variant `echo_supervised_inference_recipe_xla_mixed_precision.py` (XLA + float16),
-      included in `benchmark_inference_variants.py`. The CPU check of float16 above already ran
-      it compiled with XLA, so the combination's outputs were the ones checked.
-- [ ] Fold the helpful ones into the recipe.
+      frames × pixels overflows to inf and every output becomes NaN.
+      `droid_model.build_float16_encoder` applies the fix.
+- [x] Folded into the recipe. On CPU (48 synthetic clips) its outputs differ from the previous
+      float32 recipe by at most 8e-04 (probabilities) and 7.7e-04 (embeddings), with no NaNs and
+      no class label changes.
+- [ ] Record the T4 speedup of the updated recipe (clips/s and GPU util) here.
 
 ## 2. Dataloader: decode JPEGs in the tf.data graph, keep clips uint8 grayscale
 

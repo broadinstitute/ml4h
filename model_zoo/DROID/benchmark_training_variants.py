@@ -49,7 +49,7 @@ import sys
 import time
 from pathlib import Path
 
-import benchmark_inference as bench
+import benchmark_gpu as bench
 
 HERE = Path(__file__).resolve().parent
 BASELINE = 'baseline'
@@ -234,11 +234,11 @@ def main():
           f'in {os.path.join(args.output, "data")}', flush=True)
     if not args.no_warm_cache:
         lmdb_dir = os.path.join(args.data_dir, 'lmdb')
-        print(f'Warmed page cache: {bench._warm_page_cache(lmdb_dir) / 2 ** 20:.0f} MiB', flush=True)
+        print(f'Warmed page cache: {bench.warm_page_cache(lmdb_dir) / 2 ** 20:.0f} MiB', flush=True)
 
     names = [BASELINE] + args.variants
     results = []
-    with bench._GpuSampler() as sampler:
+    with bench.GpuSampler() as sampler:
         if not sampler.available:
             print('nvidia-smi not found; GPU utilisation and memory will not be reported.')
         for repeat in range(args.repeats):
