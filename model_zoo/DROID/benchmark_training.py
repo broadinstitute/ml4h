@@ -1,24 +1,19 @@
-"""Training speed and GPU use of each DROID training variant relative to the current recipe.
+"""Training speed and GPU use of the DROID training recipe, at one or more batch sizes.
 
-Runs, on the same synthetic dataset:
+Each run is a fresh process that calls ``echo_supervised_training_recipe.main`` exactly as the
+command line would (MoViNet backbone trained from its checkpoint with new regression +
+classification heads, XLA and float16 as in the recipe, TensorBoard/checkpoint/early-stopping
+callbacks included), for ``--epochs`` epochs. A callback added to ``model.fit`` records when
+every training batch ends. With several ``--batch_sizes`` and ``--repeats``, runs are
+interleaved and speedups are relative to the first batch size.
 
-  baseline             echo_supervised_training_recipe
-  xla                  echo_supervised_training_recipe_xla                  (+ XLA jit_compile)
-  mixed_precision      echo_supervised_training_recipe_mixed_precision      (+ float16 encoder)
-  xla_mixed_precision  echo_supervised_training_recipe_xla_mixed_precision  (+ both)
-
-Each run is a fresh process that calls the recipe's ``main`` exactly as the command line would
-(MoViNet backbone trained from its checkpoint with new regression + classification heads,
-TensorBoard/checkpoint/early-stopping callbacks included), for ``--epochs`` epochs. A callback
-added to ``model.fit`` records when every training batch ends. Repeats are interleaved.
-
-Reported per variant (median over repeats):
+Reported per batch size (median over repeats):
 
   clips/s        training throughput in the last epoch: clips per second between the end of
                  its first and last batches. Graph compilation (epoch 1), validation and
                  checkpointing are outside it, and so is TensorBoard's profiler (training batches
-                 20-30 counted across epochs) when an epoch has at least 31 batches: 1,600
-                 synthetic clips at the default batch of 4 give 360.
+                 20-30 counted across epochs) when an epoch has at least 31 batches; a warning
+                 is printed when it has fewer (1,600 synthetic clips give 1,440 training clips).
   step ms        median time between consecutive training batches in that epoch.
   epoch 1 s      first epoch wall time including compilation, validation and checkpoint.
   GPU util %     mean nvidia-smi utilization.gpu during the measured epoch's batches.
@@ -26,23 +21,26 @@ Reported per variant (median over repeats):
   mem GiB        peak nvidia-smi memory.used. Children run with TF_FORCE_GPU_ALLOW_GROWTH=true,
                  so this is what the run allocated rather than the whole GPU.
   TF peak GiB    peak bytes TensorFlow's allocator had in use (tf.config.experimental.get_memory_info).
-  loss           training loss of the last epoch: a NaN or a value far from the baseline's
-                 means the variant is not training correctly.
+  loss           training loss of the last epoch; NaN means training broke. Without
+                 ``--learning_rate`` the recipe's learning rate is 5e-5 x batch size, so losses
+                 at different batch sizes are not directly comparable.
 
-A run that runs out of GPU memory is reported as OOM and the others continue, since float16
-may fit a batch the float32 recipe cannot.
+A run that runs out of GPU memory is reported as OOM and the others continue.
 
 The dataset is one made by make_synthetic_inference_data.py; this script adds a random
 regression label and a random two-class label to its clips and splits patients 90/10 into
 training and validation (files written under ``--output``). The labels are noise, so losses
-show the variants train alike, not that they learn anything. From model_zoo/DROID:
+show that training works, not that it learns anything. The XLA and float16 comparison
+(T4, batch 4: 2.4x faster, TF peak memory 10.2 -> 3.0 GiB) used benchmark_training_variants.py,
+now in git history. From model_zoo/DROID:
 
-  python benchmark_training_variants.py --data_dir /data/droid-synth --output /data/droid-train-variants
+  python benchmark_training.py --data_dir /data/droid-synth --output /data/droid-train-bench --batch_sizes 4 8 16
 """
 
 import argparse
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -52,15 +50,10 @@ from pathlib import Path
 import benchmark_gpu as bench
 
 HERE = Path(__file__).resolve().parent
-BASELINE = 'baseline'
-VARIANTS = {
-    BASELINE: 'echo_supervised_training_recipe',
-    'xla': 'echo_supervised_training_recipe_xla',
-    'mixed_precision': 'echo_supervised_training_recipe_mixed_precision',
-    'xla_mixed_precision': 'echo_supervised_training_recipe_xla_mixed_precision',
-}
+RECIPE = 'echo_supervised_training_recipe'
 REGRESSION_LABEL, CLASS_LABEL = 'synthetic_measure', 'synthetic_class'
 OOM_MARKERS = ('ResourceExhaustedError', 'OOM when allocating', 'Out of memory', 'out of memory')
+PROFILER_LAST_BATCH = 30  # TensorBoard profile_batch=[20, 30] in model_descriptions/echo.py
 
 
 def make_training_files(data_dir, out_dir, seed=0):
@@ -76,15 +69,18 @@ def make_training_files(data_dir, out_dir, seed=0):
     os.makedirs(out_dir)
     wide_file, splits_file = os.path.join(out_dir, 'wide_train.pq'), os.path.join(out_dir, 'splits_train.json')
     wide.to_parquet(wide_file, index=False)
+    patient = wide['sample_id'].map(lambda s: int(s.split('_')[0]))
+    valid_patients = set(patients[:n_valid])
+    n_valid_clips = int(patient.isin(valid_patients).sum())
     with open(splits_file, 'w') as f:
         json.dump(dict(patient_train=patients[n_valid:], patient_valid=patients[:n_valid], patient_test=[]), f)
-    return wide_file, splits_file, len(patients) - n_valid, n_valid
+    return wide_file, splits_file, len(patients) - n_valid, n_valid, len(wide) - n_valid_clips, n_valid_clips
 
 
 def _child(args):
     """Train one recipe in this process, recording each training batch's end time."""
     sys.path.insert(0, str(HERE))
-    recipe = __import__(args.child)
+    recipe = __import__(RECIPE)
     import tensorflow as tf
 
     epochs = []
@@ -150,15 +146,15 @@ def _child(args):
                        tensorflow=tf.__version__, tf_peak_memory_mib=bench.tf_peak_memory_mib()), f)
 
 
-def _run(name, args, repeat, sampler):
-    recipe = VARIANTS[name]
+def _run(batch_size, args, repeat, sampler):
+    name = f'batch{batch_size}'
     tag = f'{name}_run{repeat}'
     output_dir, result_path = os.path.join(args.output, tag), os.path.join(args.output, f'{tag}_timing.json')
     log_path = os.path.join(args.output, f'{tag}.log')
     command = [
-        sys.executable, os.path.abspath(__file__), '--child', recipe, '--child_output', output_dir,
+        sys.executable, os.path.abspath(__file__), '--child', '--child_output', output_dir,
         '--child_result', result_path, '--data_dir', args.data_dir, '--wide_file', args.wide_file,
-        '--splits_file', args.splits_file, '--batch_size', str(args.batch_size), '--epochs', str(args.epochs),
+        '--splits_file', args.splits_file, '--batch_size', str(batch_size), '--epochs', str(args.epochs),
         '--n_input_frames', str(args.n_input_frames), '--skip_modulo', str(args.skip_modulo),
         '--loader_workers', str(args.loader_workers), '--prefetch_batches', str(args.prefetch_batches),
         '--movinet_chkp_dir', args.movinet_chkp_dir, '--output', args.output,
@@ -169,7 +165,7 @@ def _run(name, args, repeat, sampler):
         code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(HERE),
                               env=bench.child_environment()).returncode
     total = time.time() - start
-    result = dict(variant=name, recipe=recipe, repeat=repeat, total_seconds=total, log=log_path)
+    result = dict(batch_size=batch_size, repeat=repeat, total_seconds=total, log=log_path)
     if code != 0:
         with open(log_path, errors='replace') as log:
             text = log.read()
@@ -188,8 +184,8 @@ def _run(name, args, repeat, sampler):
     steps = [b - a for a, b in zip(ends, ends[1:])]
     result.update(
         status='ok', gpus_visible=marks['gpus'], tensorflow=marks['tensorflow'],
-        tf_peak_memory_mib=marks['tf_peak_memory_mib'],
-        clips_per_second=args.batch_size * (len(ends) - 1) / window,
+        tf_peak_memory_mib=marks['tf_peak_memory_mib'], batches_per_epoch=len(first['batch_ends']),
+        clips_per_second=batch_size * (len(ends) - 1) / window,
         step_ms_median=1000 * statistics.median(steps), steps_measured=len(steps),
         first_epoch_seconds=first['end'] - first['start'], last_epoch_seconds=last['end'] - last['start'],
         loss=last['loss'], val_loss=last['val_loss'], losses=[e['loss'] for e in marks['epochs']],
@@ -205,84 +201,92 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--data_dir', required=True, help='Directory written by make_synthetic_inference_data.py.')
     parser.add_argument('--output', required=True, help='New directory for runs, logs and results.json.')
-    parser.add_argument('--variants', nargs='+', default=[v for v in VARIANTS if v != BASELINE],
-                        choices=[v for v in VARIANTS if v != BASELINE], help='Variants to compare with the baseline.')
-    parser.add_argument('--repeats', type=int, default=1, help='Runs per variant, interleaved.')
+    parser.add_argument('--batch_sizes', type=int, nargs='+', default=[4],
+                        help='Batch sizes to run; speedups are relative to the first.')
+    parser.add_argument('--repeats', type=int, default=1, help='Runs per batch size, interleaved.')
     parser.add_argument('--epochs', type=int, default=2, help='At least 2: the last epoch is the one measured.')
-    parser.add_argument('--batch_size', type=int, default=4)
     parser.add_argument('--n_input_frames', type=int, default=32, help='Training recipe default.')
     parser.add_argument('--skip_modulo', type=int, default=2, help='Training recipe default.')
     parser.add_argument('--loader_workers', type=int, default=4)
     parser.add_argument('--prefetch_batches', type=int, default=1)
     parser.add_argument('--movinet_chkp_dir', default=str(bench.DEFAULT_MOVINET_DIR))
     parser.add_argument('--no_warm_cache', action='store_true', help='Skip reading the LMDBs before the runs.')
-    parser.add_argument('--child', help=argparse.SUPPRESS)
+    parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--child_output', help=argparse.SUPPRESS)
     parser.add_argument('--child_result', help=argparse.SUPPRESS)
     parser.add_argument('--wide_file', help=argparse.SUPPRESS)
     parser.add_argument('--splits_file', help=argparse.SUPPRESS)
+    parser.add_argument('--batch_size', type=int, help=argparse.SUPPRESS)  # set per child run
     args = parser.parse_args()
     if args.child:
         return _child(args)
-    if args.epochs < 2 or args.repeats < 1:
-        parser.error('--epochs must be at least 2 and --repeats positive')
+    if args.epochs < 2 or args.repeats < 1 or min(args.batch_sizes) < 1 or len(set(args.batch_sizes)) != len(args.batch_sizes):
+        parser.error('--epochs must be at least 2, --repeats positive and --batch_sizes positive and distinct')
 
     os.makedirs(args.output, exist_ok=False)  # never mix results from different runs
-    args.wide_file, args.splits_file, n_train, n_valid = make_training_files(
+    args.wide_file, args.splits_file, n_train, n_valid, train_clips, valid_clips = make_training_files(
         args.data_dir, os.path.join(args.output, 'data'))
     print(f'Training labels and splits: {n_train} training / {n_valid} validation patients '
-          f'in {os.path.join(args.output, "data")}', flush=True)
+          f'({train_clips} / {valid_clips} clips) in {os.path.join(args.output, "data")}', flush=True)
+    if max(args.batch_sizes) > valid_clips:
+        shutil.rmtree(args.output)  # nothing ran; let the same --output be reused
+        parser.error(f'--batch_sizes up to {max(args.batch_sizes)} need at least that many validation clips; '
+                     f'the dataset has {valid_clips}. Make more synthetic studies.')
     if not args.no_warm_cache:
         lmdb_dir = os.path.join(args.data_dir, 'lmdb')
         print(f'Warmed page cache: {bench.warm_page_cache(lmdb_dir) / 2 ** 20:.0f} MiB', flush=True)
 
-    names = [BASELINE] + args.variants
     results = []
     with bench.GpuSampler() as sampler:
         if not sampler.available:
             print('nvidia-smi not found; GPU utilisation and memory will not be reported.')
         for repeat in range(args.repeats):
-            for name in names:
-                results.append(_run(name, args, repeat, sampler))
+            for batch_size in args.batch_sizes:
+                results.append(_run(batch_size, args, repeat, sampler))
 
     summary = {}
-    for name in names:
-        runs = [r for r in results if r['variant'] == name and r['status'] == 'ok']
+    for batch_size in args.batch_sizes:
+        runs = [r for r in results if r['batch_size'] == batch_size and r['status'] == 'ok']
         if not runs:
-            summary[name] = dict(recipe=VARIANTS[name], status='OOM')
+            summary[batch_size] = dict(status='OOM')
             continue
         median = lambda key: statistics.median(r[key] for r in runs)
-        summary[name] = dict(
-            recipe=VARIANTS[name], status='ok', runs=len(runs),
+        summary[batch_size] = dict(
+            status='ok', runs=len(runs), batches_per_epoch=runs[0]['batches_per_epoch'],
             clips_per_second=median('clips_per_second'), step_ms_median=median('step_ms_median'),
             first_epoch_seconds=median('first_epoch_seconds'), loss=median('loss'), val_loss=median('val_loss'),
             **bench.median_gpu(runs),
         )
-    base = summary[BASELINE]
-    for name in args.variants:
-        if summary[name]['status'] == 'ok' and base['status'] == 'ok':
-            summary[name]['speedup'] = summary[name]['clips_per_second'] / base['clips_per_second']
+    base = summary[args.batch_sizes[0]]
+    for s in summary.values():
+        if s['status'] == 'ok' and base['status'] == 'ok':
+            s['speedup'] = s['clips_per_second'] / base['clips_per_second']
 
-    print(f'\n=== Training summary: batch {args.batch_size}, {args.n_input_frames} frames, last of '
-          f'{args.epochs} epochs measured, median over {args.repeats} repeat(s) ===')
-    print(f"{'variant':<21}{'clips/s':>9}{'speedup':>9}{'step ms':>9}{'epoch 1 s':>11}{bench.GPU_HEADER}{'loss':>9}")
-    for name in names:
-        s = summary[name]
+    print(f'\n=== Training summary: {args.n_input_frames} frames, last of {args.epochs} epochs measured, '
+          f'median over {args.repeats} repeat(s) ===')
+    print(f"{'batch':<8}{'clips/s':>9}{'speedup':>9}{'step ms':>9}{'epoch 1 s':>11}{bench.GPU_HEADER}{'loss':>9}")
+    for batch_size, s in summary.items():
         if s['status'] != 'ok':
-            print(f"{name:<21}{'OOM: out of GPU memory':>40}")
+            print(f"{batch_size:<8}{'OOM: out of GPU memory':>40}")
             continue
-        speedup = f"{s['speedup']:.2f}x" if 'speedup' in s else ('1.00x' if name == BASELINE else 'n/a')
-        print(f"{name:<21}{s['clips_per_second']:>9.1f}{speedup:>9}{s['step_ms_median']:>9.0f}"
+        speedup = f"{s['speedup']:.2f}x" if 'speedup' in s else 'n/a'
+        print(f"{batch_size:<8}{s['clips_per_second']:>9.1f}{speedup:>9}{s['step_ms_median']:>9.0f}"
               f"{s['first_epoch_seconds']:>11.0f}{bench.gpu_columns(s)}{s['loss']:>9.4f}")
     ok_runs = [r for r in results if r['status'] == 'ok']
     if ok_runs and not ok_runs[0]['gpus_visible']:
         print('WARNING: TensorFlow saw no GPU; these are CPU timings.')
     if any(r['status'] == 'ok' and r['loss'] != r['loss'] for r in results):
         print('WARNING: a run ended with a NaN training loss.')
+    short = [b for b, s in summary.items() if s['status'] == 'ok' and s['batches_per_epoch'] <= PROFILER_LAST_BATCH]
+    if short:
+        print(f'WARNING: batch size(s) {short} have at most {PROFILER_LAST_BATCH} batches per epoch, so '
+              f'TensorBoard\'s profiler (batches 20-{PROFILER_LAST_BATCH}) runs inside the measured epoch '
+              'and slows it; use more synthetic data.')
 
     results_path = os.path.join(args.output, 'results.json')
     with open(results_path, 'w') as f:
-        json.dump(dict(arguments=vars(args), summary=summary, runs=results), f, indent=2)
+        json.dump(dict(arguments=vars(args), summary={str(k): v for k, v in summary.items()}, runs=results),
+                  f, indent=2)
     print(f'\nFull results: {results_path}')
 
 

@@ -1,4 +1,4 @@
-"""GPU measurement helpers shared by the DROID benchmarks (benchmark_training_variants.py).
+"""GPU measurement helpers shared by the DROID benchmarks (benchmark_training.py).
 
 ``GpuSampler`` polls nvidia-smi in the background; benchmark children run with
 ``child_environment()`` so TensorFlow allocates GPU memory as needed and nvidia-smi's memory

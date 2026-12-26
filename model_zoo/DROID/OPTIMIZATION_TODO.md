@@ -130,16 +130,27 @@ GIL and producing another float32 copy.
 
 ## 5. Training
 
-- [ ] Mixed precision (`mixed_float16`) with float32 output heads; T4 and V100 both
-      have tensor cores. Measure speed and check metrics are unchanged.
-      Variants `echo_supervised_training_recipe_{xla,mixed_precision,xla_mixed_precision}.py`
-      (float16 adds a `LossScaleOptimizer`) and `benchmark_training_variants.py`, which trains each
-      for 2 epochs on the synthetic data with random labels and reports clips/s, GPU util,
-      memory bandwidth and GPU memory. Ran on CPU (48 clips, 8 frames): baseline, XLA and
-      XLA + float16 all train, last-epoch losses 1.54 / 1.52 / 1.54. float16 without XLA has no
-      CPU kernel, so it is first tested on the T4.
-- [ ] Run `benchmark_training_variants.py` on the T4 and record speedups and memory here.
-      Default batch is 4; if float16 leaves memory to spare, try larger `--batch_size`.
+- [x] XLA and mixed precision (`mixed_float16`, float32 heads, `LossScaleOptimizer`). Compared
+      with copies of the recipe and `benchmark_training_variants.py` (now in git history), which
+      trains each for 2 epochs on 1,600 synthetic clips with random labels. T4, batch 4,
+      32 frames, 1 repeat:
+
+      | variant          | clips/s | speedup | step ms | GPU util % | mem bw % | mem GiB | TF peak GiB |  loss |
+      |------------------|--------:|--------:|--------:|-----------:|---------:|--------:|------------:|------:|
+      | baseline         |     3.9 |   1.00x |    1033 |         97 |       78 |    13.6 |        10.2 | 1.684 |
+      | XLA              |     7.3 |   1.90x |     544 |         83 |       43 |    12.2 |         4.4 | 1.679 |
+      | float16          |     4.5 |   1.16x |     890 |         95 |       70 |     8.1 |         7.8 | 1.689 |
+      | XLA + float16    |     9.2 |   2.39x |     428 |         80 |       34 |     6.2 |         3.0 | 1.686 |
+
+      Unlike inference, float32 training kept the GPU ~97% busy, so float16 helps, and the two
+      add up. Both are now always on in `echo_supervised_training_recipe.py`. Losses agree, but
+      the labels are noise: still check a real task.
+- [ ] Train one real task with XLA + float16 and compare validation metrics with an earlier
+      float32 run.
+- [ ] Larger batches: TF peak memory is 3.0 GiB at batch 4, so try
+      `benchmark_training.py --batch_sizes 4 8 16`. Without `--learning_rate` the recipe's
+      learning rate is 5e-5 x batch size, so a new batch size also changes training.
+- [ ] GPU util is ~80% with both on: the loader is becoming the training limit too (steps 2-3).
 - [ ] `--fine_tune` (frozen backbone): option to compute embeddings once and train
       heads on the cache (trade-off: no random start frames or augmentation).
 - [ ] `SurvivalMetricsCallback` repeats the whole validation set every 5 epochs, and
