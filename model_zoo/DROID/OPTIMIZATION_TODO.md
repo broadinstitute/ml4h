@@ -111,9 +111,9 @@ Files: `data_descriptions/video_io.py`, `data_descriptions/echo.py`,
       files, an unreliable frame index, `--video_decode_mode sequential`, and packets that are
       not self-contained JPEGs (no Huffman tables, as from some writers, or truncated).
 - [x] Cast, scale to [0, 1] and tile to 3 channels: on the GPU for inference (inside the
-      XLA-compiled `predict_batch`, which now takes uint8). Training does it per batch in
-      tf.data on the CPU (or per clip before the augmentations, which work on float32 RGB),
-      because doing it in the model would change the saved model's input and checkpoints.
+      XLA-compiled `predict_batch`, which now takes uint8). Training does it on the GPU too,
+      at the start of the train step (step 3). Validation batches are still float32 RGB, converted
+      per clip in the loader's parallel step (a batch-wide conversion ran on one thread).
 - [x] Tests: frame selection and random-start draws match `decode_clip` and pixels are within
       1 level (`test_video_loading.py`, including OpenCV-written AVIs).
 - [x] Benchmark the loader alone (14-core ARM sandbox, synthetic 224x224 MJPEG, 32 frames
@@ -153,13 +153,33 @@ Files: `data_descriptions/video_io.py`, `data_descriptions/echo.py`,
 
 ## 3. Augmentations on the GPU, per batch
 
-Why: transforms run eagerly per clip inside `py_function` (`echo.py:75-77`), holding the
-GIL and producing another float32 copy.
+Why: transforms ran eagerly per clip inside `py_function`, holding the GIL and producing another
+float32 copy. They are off by default (`--transforms`, applied with `--transform_prob`, 0.05), so
+this speeds up only runs that enable them; the uint8 training input below helps every run.
 
-- [ ] Rewrite `data_descriptions/transforms.py` to operate on a batch `(B, T, H, W, C)`
-      with per-clip parameters, inside a `tf.function` on the GPU.
-- [ ] Keep the same distributions and the shared-across-frames behaviour; extend
-      `test_transforms.py` to cover the batched versions.
+- [x] `data_descriptions/transforms.py` operates on a batch `(B, T, H, W, C)` with per-clip
+      parameters (`apply_batch`); the per-clip call `transform(video)` goes through the same code
+      as a batch of one. All five transforms are XLA-compatible, because Keras compiles the whole
+      train step: `RandomJitterRotate` uses `warp_bilinear` (gathers, same map as
+      `ImageProjectiveTransformV3`, which has no XLA kernel) instead of that op.
+- [x] Same distributions and shared-across-frames behaviour (`test_batched_transforms.py`):
+      the warp matches `ImageProjectiveTransformV3` to 1e-5, the jitter/rotate matches the old
+      per-clip code for the same random draws, parameters are shared across a clip's frames and
+      differ between clips, `p` gates per clip, and every transform compiles with XLA at a dynamic
+      batch size. One difference: random numbers now come from TensorFlow's global generator
+      (`tf.random.set_seed`), and the sector-mask / brightness-contrast branch choices are made per
+      clip as before.
+- [x] The training loader yields uint8 grayscale (`make_dataset(..., uint8_clips=True)`) and
+      `model_descriptions.clip_input.train_on_uint8_clips(model, transforms)` wraps the model's
+      `train_step`: scale, tile to 3 channels, augment, all inside the XLA-compiled step. The
+      model, its saved weights and checkpoints are unchanged; validation stays float32 RGB.
+      Tested under Keras 3 and legacy `tf_keras`, with XLA, float16 and `LossScaleOptimizer`.
+- [ ] T4: `benchmark_loaders.py --stages training --transforms jitter_rotate sector_mask flip
+      gaussian_noise brightness_contrast --transform_prob 0.5` (old tree: CPU per clip; new: GPU
+      per batch), and the same without `--transforms` to see the smaller host-to-device copy alone.
+      Check that a real run with `--transforms` still trains (loss and validation metrics sensible).
+- Cost: on a CPU the batched jitter/rotate is slower than the old op (21 ms under XLA vs 11 ms for
+  4 clips of 32x224x224x3); it is meant for the GPU, and the recipe no longer uses the CPU path.
 
 ## 4. tf.data pipeline settings
 

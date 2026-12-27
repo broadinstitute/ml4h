@@ -69,7 +69,7 @@ READ_WORKERS = 2
 
 
 def make_dataset(input_dd, output_dd, sample_ids, batch_size, output_signature,
-                 shuffle, workers=4, seed=None, read_workers=READ_WORKERS):
+                 shuffle, workers=4, seed=None, read_workers=READ_WORKERS, uint8_clips=False):
     """Load clips in parallel; prepare immutable label tensors once.
 
     Shuffle IDs/labels before decoding. Never cache decoded clips, open LMDB
@@ -78,6 +78,10 @@ def make_dataset(input_dd, output_dd, sample_ids, batch_size, output_signature,
 
     Clips are decoded in the graph, then converted to the float32 RGB the model takes in the same
     parallel step (one thread per clip: a batch-wide conversion would run on a single thread).
+
+    With ``uint8_clips`` the batches stay uint8 grayscale ``(B, T, H, W, 1)``, 12x smaller, for
+    ``model_descriptions.clip_input.train_on_uint8_clips`` to scale and augment on the device.
+    ``input_dd`` must then have no transforms: give them to that function instead.
     """
     if workers < 1 or batch_size < 1:
         raise ValueError('workers and batch_size must be positive')
@@ -100,6 +104,9 @@ def make_dataset(input_dd, output_dd, sample_ids, batch_size, output_signature,
 
     clip_shape = tuple(image_spec.shape[1:])
     transforms = getattr(input_dd, 'transforms', None)
+    if uint8_clips and transforms:
+        raise ValueError('uint8_clips leaves augmentation to the device: pass the transforms to '
+                         'train_on_uint8_clips, not the input description')
 
     @tf.autograph.experimental.do_not_convert
     def transform_clip(video):
@@ -113,7 +120,8 @@ def make_dataset(input_dd, output_dd, sample_ids, batch_size, output_signature,
         return packets, pixels, targets
 
     def decode(packets, pixels, targets):
-        return to_model_input(_decode_jpegs(packets, pixels, clip_shape)), targets
+        video = _decode_jpegs(packets, pixels, clip_shape)
+        return (video if uint8_clips else to_model_input(video)), targets
 
     def transform(video, targets):
         video = tf.py_function(transform_clip, [video], Tout=tf.float32)

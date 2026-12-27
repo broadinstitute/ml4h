@@ -32,6 +32,7 @@ import tensorflow as tf
 from ml4h.metrics import survival_likelihood_loss
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
 from data_descriptions.echo_dataset import make_dataset
+from model_descriptions.clip_input import train_on_uint8_clips
 from data_descriptions.transforms import AUGMENTATIONS
 from data_descriptions.wide_file import EcholabDataDescription
 from echo_defines import category_dictionaries
@@ -363,10 +364,12 @@ def main(
         raise ValueError(
             f"Unknown transforms {unknown_transforms}; choose from {sorted(AUGMENTATIONS)}.")
     train_transforms = [AUGMENTATIONS[t](p=transform_prob) for t in (transforms or [])]
+    # The augmentations run on the GPU, in the train step (train_on_uint8_clips below), so the
+    # loader yields plain uint8 clips and its description carries no transforms.
     INPUT_DD_TRAIN = LmdbEchoStudyVideoDataDescription(
         lmdb_folder,
         'image',
-        train_transforms,
+        [],
         n_input_frames,
         skip_modulo,
         randomize_start_frame=randomize_start_frame,
@@ -438,6 +441,7 @@ def main(
         output_signatures,
         shuffle=True,
         workers=loader_workers,
+        uint8_clips=True,
     ).repeat().prefetch(prefetch_batches)
 
     io_valid_ds = make_dataset(
@@ -544,6 +548,8 @@ def main(
             # XLA compiles the training step into fused kernels.
             jit_compile=True,
         )
+        # Training batches arrive as uint8 grayscale: scale, tile and augment them on the device.
+        train_on_uint8_clips(model, train_transforms)
 
     options = tf.data.Options()
     options.experimental_distribute.auto_shard_policy = tf.data.experimental.AutoShardPolicy.DATA

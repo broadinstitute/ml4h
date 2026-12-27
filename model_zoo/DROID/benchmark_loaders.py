@@ -276,7 +276,8 @@ def run_training_stage(args, dirs):
             command = [sys.executable, str(HERE / 'benchmark_training.py'), '--data_dir', args.data_dir,
                        '--output', out, '--batch_sizes', *map(str, args.batch_sizes), '--epochs', str(args.epochs),
                        '--loader_workers', str(args.workers[-1] if args.training_workers is None else args.training_workers),
-                       '--movinet_chkp_dir', args.movinet_chkp_dir, '--code_dir', dirs[variant], '--no_warm_cache']
+                       '--movinet_chkp_dir', args.movinet_chkp_dir, '--code_dir', dirs[variant], '--no_warm_cache',
+                       '--transform_prob', str(args.transform_prob)] + (['--transforms', *args.transforms] if args.transforms else [])
             print(f'[training {variant} r{repeat}] running benchmark_training.py', flush=True)
             log_path = os.path.join(work, f'{variant}_r{repeat}.log')
             with open(log_path, 'w') as log:
@@ -305,7 +306,8 @@ def run_training_stage(args, dirs):
 
 
 def print_training_summary(stage, args):
-    print(f'\n=== Training end to end: clips/s (median of {args.repeats}), {args.epochs} epochs, last measured ===')
+    augmentation = f', augmentations {" ".join(args.transforms)} at p={args.transform_prob}' if args.transforms else ''
+    print(f'\n=== Training end to end: clips/s (median of {args.repeats}), {args.epochs} epochs, last measured{augmentation} ===')
     print(f"{'batch':<7}{'old':>8}{'new':>8}{'speedup':>9}{'old step ms':>13}{'new step ms':>13}"
           f"{'old GPU %':>11}{'new GPU %':>11}{'old loss':>10}{'new loss':>10}")
     for row in stage['summary']:
@@ -459,6 +461,11 @@ def main():
     parser.add_argument('--inference_skip', type=int, default=4, help='The synthetic checkpoint records 4.')
     parser.add_argument('--batch_sizes', type=int, nargs='+', default=[4], help='Training stage batch sizes.')
     parser.add_argument('--epochs', type=int, default=2, help='Training stage epochs (the last is measured).')
+    parser.add_argument('--transforms', nargs='+', default=[], choices=list(AUGMENTATIONS),
+                        help='Training stage augmentations: the old tree applies them per clip on the CPU, '
+                             'the new one per batch on the GPU. Default: none, as in the recipe.')
+    parser.add_argument('--transform_prob', type=float, default=0.5,
+                        help='Chance each --transforms augmentation applies to a clip.')
     parser.add_argument('--training_workers', type=int, help='--loader_workers for training (default: largest --workers).')
     parser.add_argument('--inference_workers', type=int, help='--loader_workers for inference (default: largest --workers).')
     parser.add_argument('--prefetch_batches', type=int, default=1)

@@ -63,8 +63,10 @@ them in the tf.data graph, outside the GIL, to uint8 grayscale `(T, H, W, 1)`. T
 grayscale stored as RGB, so one channel is enough and a batch is 12x smaller than float32 RGB.
 
 - Inference batches stay uint8; `predict_batch` scales and tiles them to the model's float32
-  RGB on the GPU (`echo_dataset.to_model_input`). Training converts per batch in tf.data, or per
-  clip before the augmentations, which need float32 RGB.
+  RGB on the GPU (`echo_dataset.to_model_input`). Training batches are uint8 too: the model's
+  train step scales, tiles and augments them on the GPU (`clip_input.train_on_uint8_clips`,
+  `transforms.apply_batch`, per-clip parameters, XLA-compatible). Validation batches are float32
+  RGB, converted per clip in the loader.
 - Anything else uses PyAV as before and is converted to the same uint8 luma: other codecs or
   containers, an unreliable frame index, `--video_decode_mode sequential`, and packets that are
   not complete JPEGs (no Huffman tables, or truncated).

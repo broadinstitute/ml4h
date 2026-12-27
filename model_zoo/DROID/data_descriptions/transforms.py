@@ -2,22 +2,20 @@
 
 Contract
 --------
-Every transform is a callable with the signature ``transform(video, loading_option=None)``
-where ``video`` is a float32 clip of shape ``(T, H, W, C)`` with pixel values in
-``[0, 1]`` (i.e. already normalized by ``LmdbEchoStudyVideoDataDescription``). Each
-transform returns a clip of the same shape/range.
+Every transform works on a *batch* of clips, ``(B, T, H, W, C)`` float32 in ``[0, 1]``, with
+parameters sampled independently for every clip, and is built from XLA-compatible TF ops so it
+can run inside the compiled training step on the GPU (``droid_model.train_on_uint8_clips``).
 
-Transforms operate on the *whole clip* rather than a single frame so that
-augmentations which must be consistent across time (jitter, rotation, flips, and
-optionally the mask sector) can share the same sampled parameters across frames.
+* ``transform.apply_batch(videos)`` is the batch entry point.
+* ``transform(video, loading_option=None)`` keeps the original per-clip signature: a single
+  ``(T, H, W, C)`` clip goes through the same code as a batch of one, so ``LmdbEchoStudyVideoDataDescription``
+  can still apply transforms eagerly on the CPU. A 5-D input is treated as a batch.
 
-Native TensorFlow ops are used wherever they exist (flips, the projective-transform
-op behind Keras' rotation/translation layers, the RNG). Augmentations without a
-native op (rectangular masking, per-channel brightness/contrast, per-frame noise)
-are written with elementwise TF ops.
+Augmentations that must be consistent across time (jitter, rotation, flips, optionally the mask
+sector, brightness/contrast) share one set of sampled parameters across the frames of a clip.
+Each transform is applied to a clip with probability ``p``, decided per clip.
 
-These run eagerly inside ``get_raw_data`` (the ml4ht generator path), so scalar
-Python control flow on tensors is fine.
+Random numbers come from TensorFlow's global generator, so ``tf.random.set_seed`` seeds them.
 """
 
 import numpy as np
@@ -34,13 +32,51 @@ __all__ = [
 ]
 
 
+def _per_clip(mask):
+    """``(B,)`` mask shaped to broadcast against ``(B, T, H, W, C)``."""
+    return mask[:, None, None, None, None]
+
+
+def warp_bilinear(videos, a0, a1, a2, b0, b1, b2):
+    """Resample every clip through its own affine map, bilinear, zero outside the frame.
+
+    Output pixel ``(x, y)`` of clip ``i`` takes the input at
+    ``(a0 x + a1 y + a2, b0 x + b1 y + b2)`` (each argument is ``(B,)``), the convention of
+    ``tf.raw_ops.ImageProjectiveTransformV3`` with ``fill_mode='CONSTANT'``, which has no XLA
+    kernel. One gather per bilinear corner moves whole ``T*C`` pixel columns, because every
+    frame of a clip shares the map.
+    """
+    shape = tf.shape(videos)
+    b, t, h, w, c = shape[0], shape[1], shape[2], shape[3], shape[4]
+    ys, xs = tf.meshgrid(tf.range(h, dtype=tf.float32), tf.range(w, dtype=tf.float32), indexing='ij')
+    col = lambda v: v[:, None, None]
+    in_x = col(a0) * xs + col(a1) * ys + col(a2)  # (B, H, W)
+    in_y = col(b0) * xs + col(b1) * ys + col(b2)
+    x0, y0 = tf.floor(in_x), tf.floor(in_y)
+    frac_x, frac_y = in_x - x0, in_y - y0
+    # (B, H*W, T*C): one row per pixel position, holding that pixel in every frame and channel.
+    pixels = tf.reshape(tf.transpose(videos, [0, 2, 3, 1, 4]), [b, h * w, t * c])
+    last_x, last_y = tf.cast(w - 1, tf.float32), tf.cast(h - 1, tf.float32)
+
+    def corner(x, y, weight):
+        inside = (x >= 0) & (x <= last_x) & (y >= 0) & (y <= last_y)
+        flat = tf.cast(tf.clip_by_value(y, 0.0, last_y) * tf.cast(w, tf.float32)
+                       + tf.clip_by_value(x, 0.0, last_x), tf.int32)
+        values = tf.gather(pixels, tf.reshape(flat, [b, h * w]), batch_dims=1)
+        return values * tf.reshape(tf.where(inside, weight, 0.0), [b, h * w, 1])
+
+    out = (corner(x0, y0, (1 - frac_x) * (1 - frac_y)) + corner(x0 + 1, y0, frac_x * (1 - frac_y))
+           + corner(x0, y0 + 1, (1 - frac_x) * frac_y) + corner(x0 + 1, y0 + 1, frac_x * frac_y))
+    return tf.transpose(tf.reshape(out, [b, h, w, t, c]), [0, 3, 1, 2, 4])
+
+
 class VideoTransform:
-    """Base class: converts input to a float32 tensor and applies ``self.p`` gating.
+    """Base class: gating with ``self.p`` and the clip/batch entry points.
 
     Parameters
     ----------
     p : float
-        Probability that the transform is applied at all. With probability
+        Probability that the transform is applied to a given clip. With probability
         ``1 - p`` the clip is returned unchanged (identity). Defaults to 1.0.
     """
 
@@ -49,11 +85,22 @@ class VideoTransform:
 
     def __call__(self, video, loading_option=None):
         video = tf.convert_to_tensor(video, dtype=tf.float32)
-        if self.p < 1.0 and tf.random.uniform(()) > self.p:
-            return video
-        return self._apply(video, loading_option)
+        if len(video.shape) == 4:  # one (T, H, W, C) clip
+            return self.apply_batch(video[None])[0]
+        return self.apply_batch(video)
 
-    def _apply(self, video, loading_option=None):
+    def apply_batch(self, videos):
+        """Transform a ``(B, T, H, W, C)`` float32 batch, each clip with its own random parameters."""
+        videos = tf.convert_to_tensor(videos, dtype=tf.float32)
+        if self.p <= 0.0:
+            return videos
+        out = self._apply_batch(videos)
+        if self.p >= 1.0:
+            return out
+        applied = tf.random.uniform((tf.shape(videos)[0],)) < self.p
+        return tf.where(_per_clip(applied), out, videos)
+
+    def _apply_batch(self, videos):
         raise NotImplementedError
 
 
@@ -62,12 +109,11 @@ class RandomJitterRotate(VideoTransform):
 
     A single translation ``(tx, ty)`` (up to ``max_shift`` of the frame width/height)
     and rotation angle (uniform in ``[-max_angle_deg, +max_angle_deg]``) are sampled
-    once and applied identically to all frames, simulating probe/camera motion that
+    once per clip and applied identically to all its frames, simulating probe/camera motion that
     is coherent across the clip. Uncovered pixels are filled with 0 (black).
 
-    Implemented with ``tf.raw_ops.ImageProjectiveTransformV3`` — the same op that
-    backs ``tf.keras.layers.RandomRotation`` / ``RandomTranslation`` — so a single
-    ``[1, 8]`` transform matrix broadcasts to every frame.
+    ``warp_bilinear`` applies the same map as ``tf.raw_ops.ImageProjectiveTransformV3`` (the op behind
+    ``tf.keras.layers.RandomRotation`` / ``RandomTranslation``) with XLA-compatible gathers.
     """
 
     def __init__(self, max_shift: float = 0.2, max_angle_deg: float = 90.0, p: float = 1.0):
@@ -75,45 +121,25 @@ class RandomJitterRotate(VideoTransform):
         self.max_shift = max_shift
         self.max_angle = max_angle_deg * np.pi / 180.0
 
-    def _apply(self, video, loading_option=None):
-        shape = tf.shape(video)
-        h = tf.cast(shape[1], tf.float32)
-        w = tf.cast(shape[2], tf.float32)
+    def _apply_batch(self, videos):
+        shape = tf.shape(videos)
+        b = shape[0]
+        h = tf.cast(shape[2], tf.float32)
+        w = tf.cast(shape[3], tf.float32)
 
-        angle = tf.random.uniform((), -self.max_angle, self.max_angle)
-        tx = tf.random.uniform((), -self.max_shift, self.max_shift) * w
-        ty = tf.random.uniform((), -self.max_shift, self.max_shift) * h
+        angle = tf.random.uniform((b,), -self.max_angle, self.max_angle)
+        tx = tf.random.uniform((b,), -self.max_shift, self.max_shift) * w
+        ty = tf.random.uniform((b,), -self.max_shift, self.max_shift) * h
 
-        cos = tf.cos(angle)
-        sin = tf.sin(angle)
+        cos, sin = tf.cos(angle), tf.sin(angle)
         # Rotation about the frame center, in the op's output->input convention
-        # (matches tf.keras get_rotation_matrix).
+        # (matches tf.keras get_rotation_matrix), then the translation: rotation @ translation.
         x_off = ((w - 1.0) - (cos * (w - 1.0) - sin * (h - 1.0))) / 2.0
         y_off = ((h - 1.0) - (sin * (w - 1.0) + cos * (h - 1.0))) / 2.0
-
-        zero = tf.zeros(())
-        one = tf.ones(())
-        rotation = tf.stack([
-            tf.stack([cos, -sin, x_off]),
-            tf.stack([sin, cos, y_off]),
-            tf.stack([zero, zero, one]),
-        ])
-        translation = tf.stack([
-            tf.stack([one, zero, -tx]),
-            tf.stack([zero, one, -ty]),
-            tf.stack([zero, zero, one]),
-        ])
-        matrix = tf.matmul(rotation, translation)
-        # Flatten row-major and drop the trailing [0, 0, 1] -> [a0..b2, c0, c1].
-        transform = tf.reshape(matrix, [-1])[:8]
-
-        return tf.raw_ops.ImageProjectiveTransformV3(
-            images=video,
-            transforms=tf.reshape(transform, [1, 8]),
-            output_shape=shape[1:3],
-            fill_value=0.0,
-            interpolation='BILINEAR',
-            fill_mode='CONSTANT',
+        return warp_bilinear(
+            videos,
+            cos, -sin, -cos * tx + sin * ty + x_off,
+            sin, cos, -sin * tx - cos * ty + y_off,
         )
 
 
@@ -122,8 +148,8 @@ class RandomSectorMask(VideoTransform):
 
     The rectangle has height uniform in ``[0, max_frac * H]`` and width uniform in
     ``[0, max_frac * W]``, positioned uniformly so it fits inside the frame. With
-    probability ``same_across_frames_prob`` the identical sector is masked in every
-    frame; otherwise an independent sector is masked per frame.
+    probability ``same_across_frames_prob`` (decided per clip) the identical sector is masked in
+    every frame; otherwise an independent sector is masked per frame.
     """
 
     def __init__(self, max_frac: float = 0.5, same_across_frames_prob: float = 0.5, p: float = 1.0):
@@ -131,41 +157,27 @@ class RandomSectorMask(VideoTransform):
         self.max_frac = max_frac
         self.same_across_frames_prob = same_across_frames_prob
 
-    def _sample(self, count, hf, wf):
-        rect_h = tf.random.uniform((count,), 0.0, self.max_frac) * hf
-        rect_w = tf.random.uniform((count,), 0.0, self.max_frac) * wf
-        top = tf.random.uniform((count,)) * (hf - rect_h)
-        left = tf.random.uniform((count,)) * (wf - rect_w)
-        return top, left, rect_h, rect_w
-
-    def _apply(self, video, loading_option=None):
-        shape = tf.shape(video)
-        t, h, w = shape[0], shape[1], shape[2]
+    def _apply_batch(self, videos):
+        shape = tf.shape(videos)
+        b, t, h, w = shape[0], shape[1], shape[2], shape[3]
         hf = tf.cast(h, tf.float32)
         wf = tf.cast(w, tf.float32)
 
-        if tf.random.uniform(()) < self.same_across_frames_prob:
-            top, left, rect_h, rect_w = self._sample(1, hf, wf)
-            top = tf.tile(top, [t])
-            left = tf.tile(left, [t])
-            rect_h = tf.tile(rect_h, [t])
-            rect_w = tf.tile(rect_w, [t])
-        else:
-            top, left, rect_h, rect_w = self._sample(t, hf, wf)
+        rect_h = tf.random.uniform((b, t), 0.0, self.max_frac) * hf
+        rect_w = tf.random.uniform((b, t), 0.0, self.max_frac) * wf
+        top = tf.random.uniform((b, t)) * (hf - rect_h)
+        left = tf.random.uniform((b, t)) * (wf - rect_w)
+        # Clips with one shared sector reuse their first frame's rectangle in every frame.
+        same = tf.random.uniform((b, 1)) < self.same_across_frames_prob
+        top, left, rect_h, rect_w = (tf.where(same, x[:, :1] + tf.zeros_like(x), x)
+                                     for x in (top, left, rect_h, rect_w))
 
         rows = tf.cast(tf.range(h), tf.float32)  # (H,)
         cols = tf.cast(tf.range(w), tf.float32)  # (W,)
-        row_in = tf.logical_and(
-            rows[None, :] >= top[:, None],
-            rows[None, :] < (top + rect_h)[:, None],
-        )  # (T, H)
-        col_in = tf.logical_and(
-            cols[None, :] >= left[:, None],
-            cols[None, :] < (left + rect_w)[:, None],
-        )  # (T, W)
-        inside = tf.logical_and(row_in[:, :, None], col_in[:, None, :])  # (T, H, W)
-        keep = tf.cast(tf.logical_not(inside), video.dtype)[..., None]  # (T, H, W, 1)
-        return video * keep
+        row_in = ((rows >= top[:, :, None]) & (rows < (top + rect_h)[:, :, None]))  # (B, T, H)
+        col_in = ((cols >= left[:, :, None]) & (cols < (left + rect_w)[:, :, None]))  # (B, T, W)
+        inside = row_in[:, :, :, None] & col_in[:, :, None, :]  # (B, T, H, W)
+        return videos * tf.cast(tf.logical_not(inside), videos.dtype)[..., None]
 
 
 class RandomFlip(VideoTransform):
@@ -180,12 +192,12 @@ class RandomFlip(VideoTransform):
         self.horizontal_prob = horizontal_prob
         self.vertical_prob = vertical_prob
 
-    def _apply(self, video, loading_option=None):
-        if tf.random.uniform(()) < self.horizontal_prob:
-            video = tf.image.flip_left_right(video)
-        if tf.random.uniform(()) < self.vertical_prob:
-            video = tf.image.flip_up_down(video)
-        return video
+    def _apply_batch(self, videos):
+        b = tf.shape(videos)[0]
+        horizontal = tf.random.uniform((b,)) < self.horizontal_prob
+        vertical = tf.random.uniform((b,)) < self.vertical_prob
+        videos = tf.where(_per_clip(horizontal), tf.reverse(videos, [3]), videos)
+        return tf.where(_per_clip(vertical), tf.reverse(videos, [2]), videos)
 
 
 class RandomGaussianNoise(VideoTransform):
@@ -201,20 +213,19 @@ class RandomGaussianNoise(VideoTransform):
         super().__init__(p)
         self.max_fraction = max_fraction
 
-    def _apply(self, video, loading_option=None):
-        shape = tf.shape(video)
-        frame_max = tf.reduce_max(video, axis=[1, 2, 3], keepdims=True)  # (T, 1, 1, 1)
-        std_shape = tf.stack([shape[0], 1, 1, 1])  # (T, 1, 1, 1)
-        std = tf.random.uniform(std_shape, 0.0, self.max_fraction) * frame_max
+    def _apply_batch(self, videos):
+        shape = tf.shape(videos)
+        frame_max = tf.reduce_max(videos, axis=[2, 3, 4], keepdims=True)  # (B, T, 1, 1, 1)
+        std = tf.random.uniform(tf.stack([shape[0], shape[1], 1, 1, 1]), 0.0, self.max_fraction) * frame_max
         noise = tf.random.normal(shape) * std
-        return tf.clip_by_value(video + noise, 0.0, 1.0)
+        return tf.clip_by_value(videos + noise, 0.0, 1.0)
 
 
 class RandomBrightnessContrast(VideoTransform):
     """Randomly adjust brightness and/or contrast for the whole clip.
 
     A brightness delta ``~ N(0, std)`` and/or a contrast adjustment (factor
-    ``= 1 + N(0, std)``) are sampled once and applied to every frame, keeping the
+    ``= 1 + N(0, std)``) are sampled once per clip and applied to every frame, keeping the
     color shift coherent across the clip. With probability ``per_channel_prob`` the
     adjustment is drawn independently per channel; otherwise a single value is
     shared across channels. Contrast uses the standard
@@ -230,20 +241,24 @@ class RandomBrightnessContrast(VideoTransform):
         self.contrast_prob = contrast_prob
         self.per_channel_prob = per_channel_prob
 
-    def _apply(self, video, loading_option=None):
-        # Either draw one value per channel, or a single value shared across channels.
-        if tf.random.uniform(()) < self.per_channel_prob:
-            n = tf.shape(video)[-1]
-        else:
-            n = tf.constant(1)
-        out = video
-        if tf.random.uniform(()) < self.brightness_prob:
-            delta = tf.random.normal(shape=tf.stack([n]), mean=0.0, stddev=self.std)
-            out = out + tf.reshape(delta, [1, 1, 1, -1])
-        if tf.random.uniform(()) < self.contrast_prob:
-            factor = 1.0 + tf.random.normal(shape=tf.stack([n]), mean=0.0, stddev=self.std)
-            mean = tf.reduce_mean(out, axis=[0, 1, 2], keepdims=True)  # (1, 1, 1, C)
-            out = (out - mean) * tf.reshape(factor, [1, 1, 1, -1]) + mean
+    def _apply_batch(self, videos):
+        shape = tf.shape(videos)
+        b, c = shape[0], shape[4]
+
+        # Once per clip, for brightness and contrast alike: one value per channel, or one shared.
+        per_channel = tf.random.uniform((b, 1)) < self.per_channel_prob
+
+        def draw():
+            values = tf.random.normal((b, c), mean=0.0, stddev=self.std)
+            values = tf.where(per_channel, values, values[:, :1] + tf.zeros_like(values))
+            return values[:, None, None, None, :]  # (B, 1, 1, 1, C)
+
+        brightness = tf.random.uniform((b,)) < self.brightness_prob
+        out = videos + tf.where(_per_clip(brightness), draw(), 0.0)
+        contrast = tf.random.uniform((b,)) < self.contrast_prob
+        factor = tf.where(_per_clip(contrast), 1.0 + draw(), 1.0)
+        mean = tf.reduce_mean(out, axis=[1, 2, 3], keepdims=True)  # (B, 1, 1, 1, C)
+        out = (out - mean) * factor + mean
         return tf.clip_by_value(out, 0.0, 1.0)
 
 

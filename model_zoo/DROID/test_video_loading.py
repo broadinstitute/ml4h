@@ -21,7 +21,8 @@ from data_descriptions.echo_dataset import make_dataset, make_inference_dataset,
 from data_descriptions.video_io import (
     decode_clip, is_self_contained_jpeg, read_video_bytes, rgb_to_gray_uint8, select_mjpeg_packets)
 from data_descriptions.wide_file import EcholabDataDescription
-from data_descriptions.transforms import RandomFlip
+from data_descriptions.transforms import AUGMENTATIONS, RandomFlip, VideoTransform
+from model_descriptions.clip_input import train_on_uint8_clips
 from synthetic_lmdb import generate, make_avi
 
 
@@ -339,3 +340,77 @@ def test_jpeg_without_huffman_tables_is_not_self_contained():
     assert not is_self_contained_jpeg(jpeg[2:])
     assert not is_self_contained_jpeg(jpeg[:-10])  # truncated
     assert is_self_contained_jpeg(jpeg + b'\x00\x00')  # zero padding after the end marker
+
+
+def test_uint8_clips_are_the_float_batches_before_conversion(data):
+    float_ds, loader, ids = build_dataset(data)
+    root, _ = data
+    df = pd.read_parquet(root / 'wide.pq')
+    df['synthetic_target'] = np.arange(len(df))
+    output = EcholabDataDescription(df, 'sample_id', ['synthetic_target'], 'targets')
+    signature = (tf.TensorSpec((2, 8, 32, 32, 3), tf.float32), tf.TensorSpec((2, 1), tf.float32))
+    uint8_ds = make_dataset(loader, output, ids, 2, signature, False, workers=4, uint8_clips=True)
+    for (clips, labels), (video, same_labels) in zip(uint8_ds.as_numpy_iterator(), float_ds.as_numpy_iterator()):
+        assert clips.dtype == np.uint8 and clips.shape == (2, 8, 32, 32, 1)
+        np.testing.assert_array_equal(to_model_input(clips).numpy(), video)
+        np.testing.assert_array_equal(labels, same_labels)
+    loader.transforms = [RandomFlip()]
+    with pytest.raises(ValueError, match='train_on_uint8_clips'):
+        make_dataset(loader, output, ids, 2, signature, False, uint8_clips=True)
+
+
+class AddConstant(VideoTransform):
+    def __init__(self, amount):
+        super().__init__(1.0)
+        self.amount = amount
+
+    def _apply_batch(self, videos):
+        return videos + self.amount
+
+
+@pytest.mark.parametrize('jit_compile', [False, True])
+def test_train_step_scales_tiles_and_augments_uint8_clips(jit_compile):
+    """The model's loss is its mean output, so it reveals what reached the model: 255 -> 1.0, +0.25 -> 1.25."""
+    model = tf.keras.Sequential([
+        tf.keras.layers.Input((2, 4, 4, 3)), tf.keras.layers.GlobalAveragePooling3D(),
+        tf.keras.layers.Dense(1, use_bias=False, kernel_initializer='ones')])
+    model.compile(optimizer=tf.keras.optimizers.SGD(0.0), loss=lambda y_true, y_pred: tf.reduce_mean(y_pred) / 3,
+                  jit_compile=jit_compile)
+    train_on_uint8_clips(model, [AddConstant(0.25), RandomFlip(p=1)])
+    clips = tf.fill((4, 2, 4, 4, 1), tf.constant(255, tf.uint8))
+    dataset = tf.data.Dataset.from_tensor_slices((clips, tf.zeros((4, 1)))).batch(2)
+    history = model.fit(dataset, epochs=1, verbose=0)
+    assert history.history['loss'][0] == pytest.approx(1.25, abs=1e-5)  # (1.0 + 0.25) per channel, mean over 3
+    # float32 RGB batches skip the scaling but are still augmented.
+    float_ds = tf.data.Dataset.from_tensor_slices((tf.ones((4, 2, 4, 4, 3)), tf.zeros((4, 1)))).batch(2)
+    assert model.fit(float_ds, epochs=1, verbose=0).history['loss'][0] == pytest.approx(1.25, abs=1e-5)
+    # Validation is untouched: float32 in, no augmentation.
+    assert model.evaluate(float_ds, verbose=0) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_recipe_style_training_with_every_gpu_augmentation(data):
+    """uint8 loader -> all five augmentations in the train step -> XLA + float16 + loss scaling, as the recipe."""
+    root, ids = data
+    loader = LmdbEchoStudyVideoDataDescription(str(root / 'lmdb'), 'test', nframes=8, skip_modulo=3,
+                                             randomize_start_frame=True)
+    df = pd.read_parquet(root / 'wide.pq')
+    df['synthetic_target'] = np.arange(len(df)) / len(df)
+    output = EcholabDataDescription(df, 'sample_id', ['synthetic_target'], 'targets')
+    signature = (tf.TensorSpec((2, 8, 32, 32, 3), tf.float32), tf.TensorSpec((2, 1), tf.float32))
+    train = make_dataset(loader, output, ids, 2, signature, True, workers=4, seed=1, uint8_clips=True)
+    valid = make_dataset(loader, output, ids, 2, signature, False, workers=4)
+    tf.keras.mixed_precision.set_global_policy('mixed_float16')
+    try:
+        model = tf.keras.Sequential([
+            tf.keras.layers.Input((8, 32, 32, 3)), tf.keras.layers.Conv3D(4, 3, activation='relu'),
+            tf.keras.layers.GlobalAveragePooling3D(), tf.keras.layers.Dense(1, dtype='float32')])
+    finally:
+        tf.keras.mixed_precision.set_global_policy('float32')
+    model.compile(optimizer=tf.keras.mixed_precision.LossScaleOptimizer(tf.keras.optimizers.Adam(1e-2)),
+                  loss='mse', jit_compile=True)
+    train_on_uint8_clips(model, [cls(p=1.0) for cls in AUGMENTATIONS.values()])
+    before = [w.numpy().copy() for w in model.trainable_weights]
+    history = model.fit(train.repeat().prefetch(1), validation_data=valid.prefetch(1), steps_per_epoch=4,
+                        validation_steps=4, epochs=2, verbose=0)
+    assert np.isfinite(history.history['loss']).all() and np.isfinite(history.history['val_loss']).all()
+    assert any(not np.array_equal(a, w.numpy()) for a, w in zip(before, model.trainable_weights))

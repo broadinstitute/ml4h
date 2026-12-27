@@ -140,6 +140,8 @@ def _child(args):
         randomize_start_frame=True,
         loader_workers=args.loader_workers,
         prefetch_batches=args.prefetch_batches,
+        transforms=args.transforms or None,
+        transform_prob=args.transform_prob,
     )
     with open(args.child_result, 'w') as f:
         json.dump(dict(epochs=epochs, gpus=len(tf.config.list_physical_devices('GPU')),
@@ -158,8 +160,8 @@ def _run(batch_size, args, repeat, sampler):
         '--n_input_frames', str(args.n_input_frames), '--skip_modulo', str(args.skip_modulo),
         '--loader_workers', str(args.loader_workers), '--prefetch_batches', str(args.prefetch_batches),
         '--movinet_chkp_dir', args.movinet_chkp_dir, '--output', args.output,
-        '--code_dir', args.code_dir,
-    ]
+        '--code_dir', args.code_dir, '--transform_prob', str(args.transform_prob),
+    ] + (['--transforms', *args.transforms] if args.transforms else [])
     print(f'[{name} run {repeat}] running (log: {log_path})', flush=True)
     start = time.time()
     with open(log_path, 'w') as log:
@@ -211,6 +213,10 @@ def main():
     parser.add_argument('--loader_workers', type=int, default=4)
     parser.add_argument('--prefetch_batches', type=int, default=1)
     parser.add_argument('--movinet_chkp_dir', default=str(bench.DEFAULT_MOVINET_DIR))
+    parser.add_argument('--transforms', nargs='+', default=[],
+                        help='Training augmentations, as the recipe\'s --transforms (default: none, as in the recipe).')
+    parser.add_argument('--transform_prob', type=float, default=0.5,
+                        help='Chance each --transforms augmentation applies to a clip.')
     parser.add_argument('--code_dir', default=str(HERE),
                         help='model_zoo/DROID directory whose recipe and loaders are trained (default: this one). '
                              'benchmark_loaders.py points it at an older checkout to compare loaders.')
