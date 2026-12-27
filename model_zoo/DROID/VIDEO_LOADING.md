@@ -54,6 +54,26 @@ References: [TensorFlow input performance](https://www.tensorflow.org/guide/data
 [PyAV packets](https://pyav.org/docs/stable/api/packet.html),
 [LMDB environment and resource rules](https://lmdb.readthedocs.io/en/release/).
 
+## JPEG decoding in the graph
+
+For indexed MJPEG AVIs, the Python step only reads the LMDB value and demuxes, returning the
+selected frames' JPEG bytes (`video_io.select_mjpeg_packets`: same frame choice and random draw
+as `decode_clip`). `tf.io.decode_jpeg(channels=1, dct_method='INTEGER_ACCURATE')` then decodes
+them in the tf.data graph, outside the GIL, to uint8 grayscale `(T, H, W, 1)`. The videos are
+grayscale stored as RGB, so one channel is enough and a batch is 12x smaller than float32 RGB.
+
+- Inference batches stay uint8; `predict_batch` scales and tiles them to the model's float32
+  RGB on the GPU (`echo_dataset.to_model_input`). Training converts per batch in tf.data, or per
+  clip before the augmentations, which need float32 RGB.
+- Anything else uses PyAV as before and is converted to the same uint8 luma: other codecs or
+  containers, an unreliable frame index, `--video_decode_mode sequential`, and packets that are
+  not complete JPEGs (no Huffman tables, or truncated).
+- Pixels are within 1 level of 255 of the PyAV path (JPEG decoder rounding), so predictions
+  differ slightly from runs before this change.
+- Only `READ_WORKERS` (2) Python threads read and demux: more contend for the GIL and are slower.
+  All `--loader_workers` threads decode. Synthetic 224x224 clips on a 14-core machine, clips/s
+  at 1/2/4/8 workers: 371/657/1,155/1,107, against 101/168/189/88 before.
+
 ## Measured local results (2026-09-18)
 
 ARM64 Mac, 14 logical CPUs, 36 GiB RAM; TensorFlow 2.19 / legacy Keras, PyAV 18.1,

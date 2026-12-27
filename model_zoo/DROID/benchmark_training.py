@@ -79,7 +79,7 @@ def make_training_files(data_dir, out_dir, seed=0):
 
 def _child(args):
     """Train one recipe in this process, recording each training batch's end time."""
-    sys.path.insert(0, str(HERE))
+    sys.path.insert(0, args.code_dir)
     recipe = __import__(RECIPE)
     import tensorflow as tf
 
@@ -158,11 +158,12 @@ def _run(batch_size, args, repeat, sampler):
         '--n_input_frames', str(args.n_input_frames), '--skip_modulo', str(args.skip_modulo),
         '--loader_workers', str(args.loader_workers), '--prefetch_batches', str(args.prefetch_batches),
         '--movinet_chkp_dir', args.movinet_chkp_dir, '--output', args.output,
+        '--code_dir', args.code_dir,
     ]
     print(f'[{name} run {repeat}] running (log: {log_path})', flush=True)
     start = time.time()
     with open(log_path, 'w') as log:
-        code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(HERE),
+        code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, cwd=args.code_dir,
                               env=bench.child_environment()).returncode
     total = time.time() - start
     result = dict(batch_size=batch_size, repeat=repeat, total_seconds=total, log=log_path)
@@ -210,6 +211,9 @@ def main():
     parser.add_argument('--loader_workers', type=int, default=4)
     parser.add_argument('--prefetch_batches', type=int, default=1)
     parser.add_argument('--movinet_chkp_dir', default=str(bench.DEFAULT_MOVINET_DIR))
+    parser.add_argument('--code_dir', default=str(HERE),
+                        help='model_zoo/DROID directory whose recipe and loaders are trained (default: this one). '
+                             'benchmark_loaders.py points it at an older checkout to compare loaders.')
     parser.add_argument('--no_warm_cache', action='store_true', help='Skip reading the LMDBs before the runs.')
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--child_output', help=argparse.SUPPRESS)

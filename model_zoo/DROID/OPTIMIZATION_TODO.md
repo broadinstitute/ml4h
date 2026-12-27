@@ -89,7 +89,9 @@ both were folded in (they are in git history, commits `c1733be6`–`a4633167`).
 ## 2. Dataloader: decode JPEGs in the tf.data graph, keep clips uint8 grayscale
 
 GPU utilisation is 69% with the compiled model, and about 40% once XLA is on (step 1b), so
-the loader is now the main limit for inference.
+the loader is the main limit for inference. For training on the T4 it is not (step 5): step time
+grows with batch size and GPU utilisation stays ~80%, so this mainly speeds up inference and
+will matter for training on a faster GPU.
 
 Why: PyAV decode runs under the GIL and stops scaling at about 4 threads (231 clips/s,
 then 89 at 8 threads). Graph `tf.io.decode_jpeg(channels=1)` scaled to 1,230 clips/s at
@@ -99,17 +101,55 @@ RGB is 12× the bytes of uint8 gray (294 MB vs 24 MB per batch of 16).
 Files: `data_descriptions/video_io.py`, `data_descriptions/echo.py`,
 `data_descriptions/echo_dataset.py`.
 
-- [ ] Python step returns only the selected frames' JPEG packet bytes (`tf.string`
-      vector), keeping the existing frame-index logic (random start, stride, cyclic padding).
-- [ ] Decode with `tf.io.decode_jpeg(channels=1)` in a parallel `map`; batch as uint8 `(B, T, H, W)`.
-- [ ] Fallback to the current PyAV path for non-MJPEG / non-AVI files.
-- [ ] Cast, scale to [0, 1] and tile to 3 channels on the GPU (first layer of the model
-      or a small `tf.function` before it), for both training and inference.
-- [ ] Tests: frame selection matches the current decoder; pixels within ±1 level.
-- [ ] Benchmark loader alone and end to end; record here.
-- [ ] Note for users: predictions will not be bit-identical to earlier runs (±1 level).
+- [x] Python step returns only the selected frames' JPEG packet bytes (`tf.string`
+      vector), keeping the existing frame-index logic (random start, stride, cyclic padding,
+      the same single `np.random.randint` draw): `video_io.select_mjpeg_packets`.
+- [x] Decode with `tf.io.decode_jpeg(channels=1)` in a parallel `map`; batch as uint8 `(B, T, H, W, 1)`.
+      `dct_method='INTEGER_ACCURATE'`: TensorFlow's default fast IDCT is off from FFmpeg by up to
+      2 levels, this one by at most 1 (mean 0.01) and costs about 6% decode time.
+- [x] Fallback to the current PyAV path (uint8 luma from `decode_clip`) for non-MJPEG / non-AVI
+      files, an unreliable frame index, `--video_decode_mode sequential`, and packets that are
+      not self-contained JPEGs (no Huffman tables, as from some writers, or truncated).
+- [x] Cast, scale to [0, 1] and tile to 3 channels: on the GPU for inference (inside the
+      XLA-compiled `predict_batch`, which now takes uint8). Training does it per batch in
+      tf.data on the CPU (or per clip before the augmentations, which work on float32 RGB),
+      because doing it in the model would change the saved model's input and checkpoints.
+- [x] Tests: frame selection and random-start draws match `decode_clip` and pixels are within
+      1 level (`test_video_loading.py`, including OpenCV-written AVIs).
+- [x] Benchmark the loader alone (14-core ARM sandbox, synthetic 224x224 MJPEG, 32 frames
+      at stride 2, random start, batch 16, 100-frame clips, warm cache), clips/s, old vs new:
+
+      | loader workers | old (PyAV in `py_function`) | new (graph decode) |
+      |---------------:|----------------------------:|-------------------:|
+      |              1 |                         101 |                371 |
+      |              2 |                         168 |                657 |
+      |              4 |                         189 |              1,155 |
+      |              8 |                          88 |              1,107 |
+
+      The old loader stops scaling at 4 workers, as expected. The new one is limited by the
+      Python step (read an LMDB value and demux), not the decode: with prefetched packets the
+      graph decode alone reaches 2,900 clips/s at 8 threads and 3,500 at 12, but `py_function`
+      calls contend for the GIL (8 concurrent readers delivered a tenth of what 1-2 did). The
+      Python step therefore gets `read_workers=2` threads (`echo_dataset.READ_WORKERS`)
+      and the decode all `workers`.
+- [ ] Run `benchmark_loaders.py` on the T4 (old vs new loader: loader alone, training and inference
+      end to end, and how far the predictions differ), from the repo root in the container:
+      `python model_zoo/DROID/benchmark_loaders.py --data_dir /data/droid-synth --output /data/droid-loader-bench`.
+      The loader is now
+      several times faster than the GPU needs, so expect inference GPU utilisation to rise from
+      ~40%; then try larger inference batches (step 1b). Loader alone in the sandbox (clips/s old
+      -> new at 8 workers): train 89 -> 750, inference 114 -> 1,070, train with augmentations
+      79 -> 119 (the eager per-clip transforms limit it: step 3).
+- [ ] Check production AVIs: how many take the PyAV fallback (no Huffman tables, non-MJPEG)?
+      Each one costs the old decode speed. Counting them per run would show it.
+- [ ] Cold reads: one Python reader thread's disk wait is the new limit if clips are not in the
+      page cache. Run `benchmark_dataloader.py` on real LMDBs and try `read_workers` 1/2/4.
+- [x] Note for users: predictions are not bit-identical to earlier runs (within 1 level of 255
+      per pixel, from the JPEG decoder). A JPEG corrupted inside a frame now stops inference
+      from the graph decode and is not reported per sample by `on_error` (truncated or table-less
+      JPEGs still are: they take the PyAV path).
 - Quick interim option if needed: keep PyAV but return the Y plane as uint8
-  (about 2× per thread; still collapses past 4 threads).
+  (about 2x per thread; still collapses past 4 threads).
 
 ## 3. Augmentations on the GPU, per batch
 
@@ -147,10 +187,13 @@ GIL and producing another float32 copy.
       the labels are noise: still check a real task.
 - [ ] Train one real task with XLA + float16 and compare validation metrics with an earlier
       float32 run.
-- [ ] Larger batches: TF peak memory is 3.0 GiB at batch 4, so try
-      `benchmark_training.py --batch_sizes 4 8 16`. Without `--learning_rate` the recipe's
-      learning rate is 5e-5 x batch size, so a new batch size also changes training.
-- [ ] GPU util is ~80% with both on: the loader is becoming the training limit too (steps 2-3).
+- [x] Larger batches: `benchmark_training.py --batch_sizes 4 8 16 32 64` on the T4 (results in the
+      next item): no speed-up, so keep batch 4. Without
+      `--learning_rate` the recipe's learning rate is 5e-5 x batch size, so a new batch size also
+      changes training.
+- [x] GPU util is ~80% with both on, but larger batches did not help (T4, XLA + float16, 1 repeat:
+      batch 4/8/16 = 9.4/9.8/10.1 clips/s; 32 and 64 ran out of memory), so the T4 is compute-bound
+      and the loader is not the training limit there. Keep batch 4.
 - [ ] `--fine_tune` (frozen backbone): option to compute embeddings once and train
       heads on the cache (trade-off: no random start frames or augmentation).
 - [ ] `SurvivalMetricsCallback` repeats the whole validation set every 5 epochs, and

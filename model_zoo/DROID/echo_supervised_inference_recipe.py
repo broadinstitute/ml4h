@@ -33,7 +33,7 @@ import pyarrow.parquet as pq
 import tensorflow as tf
 
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
-from data_descriptions.echo_dataset import make_inference_dataset
+from data_descriptions.echo_dataset import make_inference_dataset, to_model_input
 from echo_defines import category_dictionaries
 from model_descriptions.droid_model import build_float16_encoder, build_model, read_json, read_trained_run, with_embeddings
 import run_logging
@@ -227,7 +227,7 @@ def main(
         INPUT_DD,
         inference_ids_split,
         batch_size,
-        (n_input_frames, 224, 224, 3),
+        (n_input_frames, 224, 224),
         workers=loader_workers,
         on_error=skip_sample,
     ).prefetch(prefetch_batches)
@@ -266,10 +266,12 @@ def main(
 
     # One traced graph for every batch size (the final batch may be partial), instead of
     # dispatching each layer's ops from Python on every batch. XLA compiles it into fused kernels.
-    @tf.function(input_signature=[tf.TensorSpec((None, n_input_frames, 224, 224, 3), tf.float32)],
+    # The loader yields uint8 grayscale clips (12x fewer bytes than float32 RGB): scaling to
+    # [0, 1] and tiling to three channels happen here, on the GPU.
+    @tf.function(input_signature=[tf.TensorSpec((None, n_input_frames, 224, 224, 1), tf.uint8)],
                  jit_compile=True)
-    def predict_batch(images):
-        outputs = inference_model(images, training=False)
+    def predict_batch(clips):
+        outputs = inference_model(to_model_input(clips), training=False)
         outputs = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
         # The embedding comes out of the float16 encoder.
         return [tf.cast(output, tf.float32) for output in outputs]

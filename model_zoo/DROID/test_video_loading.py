@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import io
 from pathlib import Path
 import sys
 
@@ -16,11 +17,16 @@ import tensorflow as tf
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchmark_reference import ReferenceVideoDescription
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
-from data_descriptions.echo_dataset import make_dataset, make_inference_dataset
-from data_descriptions.video_io import decode_clip, read_video_bytes
+from data_descriptions.echo_dataset import make_dataset, make_inference_dataset, to_model_input
+from data_descriptions.video_io import (
+    decode_clip, is_self_contained_jpeg, read_video_bytes, rgb_to_gray_uint8, select_mjpeg_packets)
 from data_descriptions.wide_file import EcholabDataDescription
 from data_descriptions.transforms import RandomFlip
 from synthetic_lmdb import generate, make_avi
+
+
+# Graph JPEG decoding (libjpeg) and PyAV (FFmpeg) round differently: at most one level of 255.
+ONE_LEVEL = 1 / 255 + 1e-6
 
 
 @pytest.fixture(scope='module')
@@ -80,6 +86,11 @@ def test_production_opencv_mjpeg_encoding(tmp_path):
     avi = path.read_bytes()
     expected = decode_clip(avi, 32, 4, 5, mode='sequential', decode_threads=0)
     np.testing.assert_array_equal(decode_clip(avi, 32, 4, 5), expected)
+    # OpenCV's writer is the production one: its packets must take the graph-decode path too.
+    packets = select_mjpeg_packets(avi, 32, 4, 5)
+    assert packets is not None
+    decoded = np.stack([tf.io.decode_jpeg(p, channels=1, dct_method='INTEGER_ACCURATE').numpy() for p in packets])
+    assert np.abs(decoded.astype(int) - rgb_to_gray_uint8(expected).astype(int)).max() <= 1
 
 
 def test_mjpeg_decodes_only_selected_frames(monkeypatch):
@@ -185,7 +196,7 @@ def test_finite_validation_and_label_alignment(data, multi):
                 assert targets[2].shape == (2, 6)
             for video, label in zip(videos, labels):
                 index = int(label[0])
-                np.testing.assert_array_equal(video, loader.get_raw_data(ids[index]))
+                np.testing.assert_allclose(video, loader.get_raw_data(ids[index]), atol=ONE_LEVEL)
                 seen.append(index)
         assert seen == list(range(8))  # drop_remainder agrees with recipe step counts
 
@@ -196,10 +207,11 @@ def test_inference_dataset_keeps_order_and_partial_batch(data):
     dataset = make_inference_dataset(loader, ids, 4, (8, 32, 32, 3), workers=4)
     batches = list(dataset.as_numpy_iterator())
     assert [len(videos) for _, videos in batches] == [4, 4, 1]
+    assert all(videos.dtype == np.uint8 and videos.shape[1:] == (8, 32, 32, 1) for _, videos in batches)
     batch_ids = [s.decode() for sample_ids, _ in batches for s in sample_ids]
     assert batch_ids == list(ids)
     for video, sample_id in zip(np.concatenate([videos for _, videos in batches]), ids):
-        np.testing.assert_array_equal(video, loader.get_raw_data(sample_id))
+        np.testing.assert_allclose(to_model_input(video), loader.get_raw_data(sample_id), atol=ONE_LEVEL)
 
 
 def test_inference_dataset_skips_unreadable_samples(data):
@@ -217,7 +229,7 @@ def test_inference_dataset_skips_unreadable_samples(data):
     assert set(errors) == {missing_key, missing_lmdb}
     assert isinstance(errors[missing_key], KeyError)
     for video, sample_id in zip(np.concatenate([videos for _, videos in batches]), ids):
-        np.testing.assert_array_equal(video, loader.get_raw_data(sample_id))
+        np.testing.assert_allclose(to_model_input(video), loader.get_raw_data(sample_id), atol=ONE_LEVEL)
 
     with pytest.raises(tf.errors.OpError):
         list(make_inference_dataset(loader, requested, 4, (8, 32, 32, 3)).as_numpy_iterator())
@@ -232,7 +244,9 @@ def test_shuffle_repeat_and_cpu_augmentation(data):
         for videos, labels in dataset.as_numpy_iterator():
             for video, label in zip(videos, labels):
                 index = int(label[0])
-                np.testing.assert_array_equal(video, loader.get_raw_data(ids[index]))
+                # The transform is deterministic (always flips), so compare with the flipped clip.
+                expected = loader.get_raw_data(ids[index])
+                np.testing.assert_allclose(video, expected, atol=ONE_LEVEL)
                 order.append(index)
         assert len(set(order)) == 8
         epochs.append(order)
@@ -252,3 +266,76 @@ def test_keras_training_and_finite_validation(data):
                         steps_per_epoch=4, validation_steps=4, epochs=3, verbose=0)
     assert len(history.history['val_loss']) == 3
     assert np.isfinite(history.history['val_loss']).all()
+
+
+def test_to_model_input_scales_and_tiles_clips_and_batches():
+    video = np.array([0, 1, 128, 255], np.uint8).reshape(1, 2, 2, 1)
+    for shaped in (video, video[None]):
+        out = to_model_input(shaped).numpy()
+        assert out.dtype == np.float32 and out.shape == (*shaped.shape[:-1], 3)
+        np.testing.assert_array_equal(out[..., 0], out[..., 2])
+        np.testing.assert_array_equal(out[..., 1].ravel(), np.float32([0, 1, 128, 255]) / np.float32(255))
+
+
+@pytest.mark.parametrize('frames,stride,start', [(1, 1, 0), (8, 1, 0), (12, 3, 4), (32, 4, 31)])
+def test_selected_packets_decode_to_the_same_frames(data, frames, stride, start):
+    root, ids = data
+    video_bytes = read_video_bytes(str(root / 'lmdb'), ids[0])
+    packets = select_mjpeg_packets(video_bytes, frames, stride, start)
+    assert len(packets) == frames and all(is_self_contained_jpeg(p) for p in packets)
+    decoded = np.stack([tf.io.decode_jpeg(p, channels=1, dct_method='INTEGER_ACCURATE').numpy() for p in packets])
+    expected = rgb_to_gray_uint8(decode_clip(video_bytes, frames, stride, start))
+    assert decoded.shape == expected.shape
+    assert np.abs(decoded.astype(int) - expected.astype(int)).max() <= 1
+
+
+def test_selected_packets_draw_the_same_random_start(data):
+    root, ids = data
+    video_bytes = read_video_bytes(str(root / 'lmdb'), ids[0])
+    for seed in range(5):
+        np.random.seed(seed)
+        packets = select_mjpeg_packets(video_bytes, 3, 2, randomize_start_frame=True)
+        next_draw = np.random.randint(1 << 30)
+        np.random.seed(seed)
+        expected = rgb_to_gray_uint8(decode_clip(video_bytes, 3, 2, randomize_start_frame=True))
+        assert np.random.randint(1 << 30) == next_draw  # one draw each: same start, same RNG stream
+        decoded = np.stack([tf.io.decode_jpeg(p, channels=1, dct_method='INTEGER_ACCURATE').numpy() for p in packets])
+        assert np.abs(decoded.astype(int) - expected.astype(int)).max() <= 1
+
+
+def test_non_mjpeg_clips_are_not_packet_selected_and_use_pyav_pixels(tmp_path):
+    avi = make_avi(30, 32, codec='mpeg4')
+    assert select_mjpeg_packets(avi, 4, 2) is None
+    root = tmp_path / 'lmdb' / '7.lmdb'
+    root.parent.mkdir()
+    with lmdb.open(str(root), map_size=2**26) as env:
+        with env.begin(write=True) as txn:
+            txn.put(b'a.dcm', avi)
+    loader = LmdbEchoStudyVideoDataDescription(str(tmp_path / 'lmdb'), 'test', nframes=4, skip_modulo=2)
+    packets, pixels = loader.get_encoded_clip('1_7_a.dcm')
+    assert packets is None and pixels.dtype == np.uint8 and pixels.shape == (4, 32, 32, 1)
+    (_, video), = make_inference_dataset(loader, ['1_7_a.dcm'], 1, (4, 32, 32)).as_numpy_iterator()
+    np.testing.assert_array_equal(video[0], pixels)
+
+
+def test_sequential_mode_never_selects_packets(data):
+    root, ids = data
+    loader = LmdbEchoStudyVideoDataDescription(
+        str(root / 'lmdb'), 'test', nframes=4, skip_modulo=2, decode_mode='sequential')
+    packets, pixels = loader.get_encoded_clip(ids[0])
+    assert packets is None and pixels.shape == (4, 32, 32, 1)
+
+
+def test_jpeg_without_huffman_tables_is_not_self_contained():
+    avi = make_avi(3, 32)
+    with av.open(io.BytesIO(avi)) as container:
+        jpeg = bytes(next(p for p in container.demux(container.streams.video[0]) if p.size))
+    assert is_self_contained_jpeg(jpeg)
+    stripped = jpeg
+    while b'\xff\xc4' in stripped:  # cut every define-Huffman-table segment: marker, 2-byte length, payload
+        start = stripped.index(b'\xff\xc4')
+        stripped = stripped[:start] + stripped[start + 2 + int.from_bytes(stripped[start + 2:start + 4], 'big'):]
+    assert len(stripped) < len(jpeg) and not is_self_contained_jpeg(stripped)
+    assert not is_self_contained_jpeg(jpeg[2:])
+    assert not is_self_contained_jpeg(jpeg[:-10])  # truncated
+    assert is_self_contained_jpeg(jpeg + b'\x00\x00')  # zero padding after the end marker
