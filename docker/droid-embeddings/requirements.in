@@ -11,6 +11,9 @@ numpy==2.1.3
 protobuf>=5.29,<6
 tensorflow-datasets==4.9.9
 tensorflow-metadata==1.17.3
+# uv ignores upper bounds on Requires-Python: backports.strenum 1.3.1 (via ai-edge-litert, from
+# tf-models-official) needs Python < 3.11, which pip refuses.
+backports.strenum<1.3
 
 # PyTorch and JAX on CUDA 13 (driver >= 580): image ViTs, V-JEPA 2.1, EchoPrime, PanEcho,
 # EchoCLIP (PyTorch) and VideoPrism (JAX).
