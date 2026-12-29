@@ -23,18 +23,18 @@ import argparse
 import logging
 import os
 import sys
-import tempfile
 from contextlib import ExitStack
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import tensorflow as tf
 
 from data_descriptions.echo import LmdbEchoStudyVideoDataDescription
 from data_descriptions.echo_dataset import make_inference_dataset, to_model_input
 from echo_defines import category_dictionaries
+# _ParquetBatchWriter: the name benchmark_loaders.py patches.
+from inference_common import ParquetBatchWriter as _ParquetBatchWriter
+from inference_common import inference_patients, inference_sample_ids, select_rows, split_sample_ids
 from model_descriptions.droid_model import build_float16_encoder, build_model, read_json, read_trained_run, with_embeddings
 import run_logging
 
@@ -42,58 +42,6 @@ logging.basicConfig(level=logging.INFO)
 tf.get_logger().setLevel(logging.ERROR)
 
 SAVE_ONEHOT_DF_FOR_EACH_CLASS = True
-
-
-class _ParquetBatchWriter:
-    """Write batches to one Parquet file, buffering at most ``rows_per_group`` rows in RAM."""
-
-    def __init__(self, path, rows_per_group=4096):
-        self.path = path
-        self.rows_per_group = rows_per_group
-        self.local_path = None
-        self.writer = None
-        self.pending = []
-        self.pending_rows = 0
-
-    def __enter__(self):
-        # pyarrow cannot write to tf.io.gfile.GFile (it lacks `closed`), so stage
-        # the file locally and copy it to the (possibly gs://) destination on success.
-        fd, self.local_path = tempfile.mkstemp(suffix='.pq')
-        os.close(fd)
-        return self
-
-    def write(self, columns):
-        """Buffer one batch given as ``{column name: equal-length array or list}``."""
-        self.pending.append(columns)
-        self.pending_rows += len(columns['sample_id'])
-        if self.pending_rows >= self.rows_per_group:
-            self.flush()
-
-    def flush(self):
-        if not self.pending:
-            return
-        columns = {
-            name: np.concatenate([np.asarray(batch[name]) for batch in self.pending])
-            for name in self.pending[0]
-        }
-        self.pending, self.pending_rows = [], 0
-        table = pa.Table.from_pandas(pd.DataFrame(columns), preserve_index=False)
-        if self.writer is None:
-            self.writer = pq.ParquetWriter(self.local_path, table.schema)
-        self.writer.write_table(table)
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        try:
-            if exc_type is None:
-                self.flush()
-            if self.writer is not None:
-                self.writer.close()
-            if exc_type is None:
-                if self.writer is None:
-                    raise ValueError(f'No prediction batches were produced for {self.path}')
-                tf.io.gfile.copy(self.local_path, self.path, overwrite=True)
-        finally:
-            os.remove(self.local_path)
 
 
 def main(
@@ -157,16 +105,7 @@ def main(
     wide_df = pd.read_parquet(wide_file)
 
     # Select only view(s) of interest
-    selected_views_idx = [category_dictionaries['view'][v] for v in selected_views]
-    selected_doppler_idx = [category_dictionaries['doppler'][v] for v in selected_doppler]
-    selected_quality_idx = [category_dictionaries['quality'][v] for v in selected_quality]
-    selected_canonical_idx = [category_dictionaries['canonical'][v] for v in selected_canonical]
-    wide_df_selected = wide_df[
-        (wide_df['view_prediction'].isin(selected_views_idx)) &
-        (wide_df['doppler_prediction'].isin(selected_doppler_idx)) &
-        (wide_df['quality_prediction'].isin(selected_quality_idx)) &
-        (wide_df['canonical_prediction'].isin(selected_canonical_idx))
-    ].copy()
+    wide_df_selected = select_rows(wide_df, selected_views, selected_doppler, selected_quality, selected_canonical)
 
     # Fill entries without measurements and get all sample_ids
     for olabel in output_labels:
@@ -175,29 +114,8 @@ def main(
     working_ids = wide_df_selected['sample_id'].values.tolist()
 
     # Read splits and partition dataset
-    splits = read_json(splits_file)
-
-    patient_train = splits['patient_train']
-    patient_valid = splits['patient_valid']
-
-    if n_train_patients != 'all':
-        n_train_patients_value = float(n_train_patients)
-        if 0 < n_train_patients_value <= 1:
-            patient_train = patient_train[:int(len(patient_train) * n_train_patients_value)]
-            patient_valid = patient_valid[:int(len(patient_valid) * n_train_patients_value)]
-        else:
-            patient_train = patient_train[:int(n_train_patients_value * 0.9)]
-            patient_valid = patient_valid[:int(n_train_patients_value * 0.1)]
-
-    if 'trainvalid' in lmdb_folder:
-        patient_inference = patient_train + patient_valid
-        if 'patient_internal_test' in splits:
-            patient_inference = patient_inference + splits['patient_internal_test']
-    else:
-        patient_inference = splits['patient_test']
-    patient_inference = set(patient_inference)
-
-    inference_ids = sorted([t for t in working_ids if int(t.split('_')[0]) in patient_inference])
+    patient_inference = inference_patients(read_json(splits_file), lmdb_folder, n_train_patients)
+    inference_ids = inference_sample_ids(working_ids, patient_inference)
     if len(inference_ids) == 0:
         logging.error(f'No matches found between {wide_file} indices and the {splits_file} indices!')
         sys.exit(1)
@@ -213,7 +131,7 @@ def main(
         decode_threads=video_decode_threads,
     )
 
-    inference_ids_split = [str(i) for i in np.array_split(inference_ids, n_splits)[split_idx]]
+    inference_ids_split = split_sample_ids(inference_ids, split_idx, n_splits)
     # A sample whose video cannot be read (missing LMDB or key, corrupt video) is logged, listed
     # in skipped_{split_idx}.csv and left out of the predictions instead of stopping the run.
     skipped_samples = []

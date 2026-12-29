@@ -7,8 +7,6 @@ try:
 except ImportError:
     from official.vision.beta.projects.movinet.modeling import movinet, movinet_model
 
-from droid_callbacks import MetricsHistoryCallback, SlackNotifierCallback, SurvivalMetricsCallback, run_validation_inference
-
 learning_rate = 0.0001
 hidden_units = 256
 dropout_rate = 0.5
@@ -159,6 +157,12 @@ def train_model(
         run_validation_inference_flag=False,
         disable_survival_metrics_callback=False,
 ):
+    # Imported here, not at module level: droid_callbacks needs the ml4h package, which the
+    # model builders (create_movinet_classifier, used by the embedding images) do not.
+    from droid_callbacks import (
+        MetricsHistoryCallback, SlackNotifierCallback, SurvivalMetricsCallback, run_validation_inference,
+    )
+
     tb_callback = tf.keras.callbacks.TensorBoard(
         log_dir=f'{output_folder}/logs',
         # Log weight histograms/distributions every epoch.

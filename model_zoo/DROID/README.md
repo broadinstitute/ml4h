@@ -39,6 +39,10 @@ pip install --user ml4ht_data_source
 
 ## Usage
 
+To embed the same clips with other video and image foundation models (plain MoViNet, an image
+ViT on one frame, V-JEPA 2.1, VideoPrism, EchoPrime, PanEcho, EchoCLIP), and to benchmark them, see
+[EMBEDDINGS.md](EMBEDDINGS.md).
+
 For parallel video loading, synthetic benchmarks, and V100 tuning, see
 [VIDEO_LOADING.md](VIDEO_LOADING.md). The training recipe defaults to four clip
 workers, selective MJPEG decoding, and one prefetched batch; the LMDB format is unchanged.
