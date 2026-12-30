@@ -14,8 +14,10 @@ URL is currently set to a localhost test server. The encoder uses rotary positio
 interpolated to the input, so clip length and resolution can differ from training (64 frames at
 384 x 384).
 
-Preprocessing follows the repository's evaluation transforms: frames resized to ``--resolution``
-(default 384; 224 is ~4x faster), [0, 1], ImageNet mean/std, layout ``(B, 3, T, S, S)``. Default
+Preprocessing follows the repository's evaluation transforms: [0, 1], ImageNet mean/std, layout
+``(B, 3, T, S, S)``. Frames stay at the LMDB's 224 x 224 (``--resolution``, default 224: 14 x 14
+patches); ``--resolution 384`` upsamples them to the training size, so that each patch covers the
+same fraction of the image as in training, at ~4-6x the compute. Default
 clip: 16 frames, every 2nd frame (tubelet size 2 -> 8 temporal tokens).
 
 Weights (MIT): dl.fbaipublicfiles.com/vjepa2/vjepa2_1_vit{b,l}_dist_vitG_384.pt, cached in
@@ -60,8 +62,9 @@ def build_parser():
     model = parser.add_argument_group('V-JEPA 2.1')
     model.add_argument('--variant', choices=VARIANTS, default='vitb',
                        help='vitb: ViT-B/16, 80M parameters, 768-d; vitl: ViT-L/16, 300M, 1024-d.')
-    model.add_argument('--resolution', type=int, default=TRAINED_SIZE,
-                       help='Input size, a multiple of 16 (default 384, as trained).')
+    model.add_argument('--resolution', type=int, default=224,
+                       help=f'Input size, a multiple of {PATCH_SIZE} (default 224, the LMDB frames; '
+                            f'{TRAINED_SIZE} as trained).')
     model.add_argument('--vjepa_repo', default=os.environ.get('VJEPA2_REPO', '/opt/vjepa2'),
                        help='vjepa2 checkout providing app/vjepa_2_1.')
     model.add_argument('--weights', help='Path to the checkpoint .pt (default: download it).')

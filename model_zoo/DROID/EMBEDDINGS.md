@@ -6,18 +6,25 @@ Seven embedding pipelines run over the same LMDB echo clips, wide file and split
 | model | script | embedding | clip (frames × stride) | input | framework |
 |---|---|---:|---|---|---|
 | Plain MoViNet-A2 (Kinetics-600, not echo-tuned) | `movinet_embeddings/movinet_embedding_inference.py` | 640 | 16 × 4 | 224, [0, 1] | TensorFlow (XLA, float16) |
-| Image ViT on one frame: DINOv3 ViT-B/16 (default), DINOv2 ViT-B/14, CLIP ViT-B/16, or any timm model | `image_vit_embeddings/image_vit_embedding_inference.py` | 768 (CLIP 512) | 1 frame | 256 (DINOv3), 224 | PyTorch |
-| V-JEPA 2.1 ViT-B/16 (or ViT-L) | `vjepa_embeddings/vjepa_embedding_inference.py` | 768 (1024) | 16 × 2 | 384 | PyTorch |
-| VideoPrism v1 base (or large) | `videoprism_embeddings/videoprism_embedding_inference.py` | 768 (1024) | 16 × 2 | 288, [0, 1] | JAX |
+| Image ViT on one frame: DINOv3 ViT-B/16 (default), DINOv2 ViT-B/14, CLIP ViT-B/16, or any timm model | `image_vit_embeddings/image_vit_embedding_inference.py` | 768 (CLIP 512) | 1 frame | 224 | PyTorch |
+| V-JEPA 2.1 ViT-B/16 (or ViT-L) | `vjepa_embeddings/vjepa_embedding_inference.py` | 768 (1024) | 16 × 2 | 224 | PyTorch |
+| VideoPrism v1 base (or large) | `videoprism_embeddings/videoprism_embedding_inference.py` | 768 (1024) | 16 × 2 | 216, [0, 1] | JAX |
 | EchoPrime video encoder | `echoprime_embeddings/echoprime_embedding_inference.py` | 512 | 16 × 2 | 224, 10% crop | PyTorch |
 | PanEcho backbone | `panecho_embeddings/panecho_embedding_inference.py` | 768 | 16 × 1 | 224, 6.25% crop | PyTorch |
 | EchoCLIP (or EchoCLIP-R), frames averaged | `echoclip_embeddings/echoclip_embedding_inference.py` | 512 | 16 × 2 | 224, 10% crop | PyTorch |
 
 Each model's own size is used; none of them is exactly 512 except EchoPrime, EchoCLIP and CLIP.
 Projecting to a common size (PCA, or a learned layer downstream) is left to the analysis.
-Preprocessing follows each model's own release (crop, resolution, mean/std, frame stride),
-which the script docstrings describe; every default can be overridden (`--n_input_frames`,
-`--skip_modulo`, `--crop_zoom`, `--resolution`, ...). Run any script with `--help`.
+Preprocessing follows each model's own release (crop, mean/std, frame stride), which the script
+docstrings describe, except resolution: every model runs at the LMDB's 224 x 224, or for
+VideoPrism at 216, the largest multiple of its 18-pixel patch not above 224, rather than
+upsampling the frames to its training size. Upsampling adds no detail, but makes each patch
+cover the same fraction of the image as in training, at several times the compute
+(`--resolution 384` for V-JEPA 2.1, `--resolution 288` for VideoPrism, `--resolution 256` for
+DINOv3); which is better for echo is worth checking on a downstream task. EchoPrime, EchoCLIP
+and PanEcho still crop a border (`--crop_zoom`) and resize back to 224, as their authors do.
+Every default can be overridden (`--n_input_frames`, `--skip_modulo`, `--crop_zoom`,
+`--resolution`, ...). Run any script with `--help`.
 
 ## Running
 

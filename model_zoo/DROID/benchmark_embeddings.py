@@ -39,7 +39,7 @@ From model_zoo/DROID, in the droid-embeddings image on the T4:
   python benchmark_embeddings.py --data_dir /data/droid-synth --output /data/emb-bench
 
 Model-specific options pass through, e.g. ``--model_args image_vit="--preset dinov2_vitb14"``
-``--model_args vjepa="--resolution 224"``. ``--random_weights`` tests the pipeline without
+``--model_args vjepa="--resolution 384"``. ``--random_weights`` tests the pipeline without
 downloading any weights (the timings are still valid; the embeddings are meaningless).
 """
 
