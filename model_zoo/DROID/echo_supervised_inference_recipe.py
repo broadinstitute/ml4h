@@ -110,6 +110,9 @@ def main(
     # Fill entries without measurements and get all sample_ids
     for olabel in output_labels:
         if olabel in wide_df_selected:
+            if isinstance(wide_df_selected[olabel].dtype, pd.CategoricalDtype):
+                # -1 is not one of a categorical column's categories, so setting it would raise.
+                wide_df_selected[olabel] = wide_df_selected[olabel].astype(object)
             wide_df_selected.loc[wide_df_selected[olabel].isna(), olabel] = -1
     working_ids = wide_df_selected['sample_id'].values.tolist()
 
